@@ -22,7 +22,12 @@ private fun sha256(s: String): String {
 // ---------------------------------------------------------------------------------
 // --- 1. 数据传输对象 (Data Transfer Objects - DTOs)
 // ---------------------------------------------------------------------------------
-
+@Serializable
+data class JoinSpaceRequest(
+    val userId: Int,
+    val inviteCode: String,
+    val nickname: String? = null // 新增字段
+)
 @Serializable
 data class User(
     val uid: Int = 0,
@@ -48,7 +53,11 @@ data class Space(
     val coverColor: String = "#FF9800",
     val createdAt: Long = System.currentTimeMillis(),
     val status: String = "active",
-    val checkInIntervalSeconds: Long = 0
+    val checkInIntervalSeconds: Long = 0,
+    // [ADDED] These fields are not columns in the 'spaces' table.
+    // They will be populated dynamically by our query.
+    @kotlinx.serialization.Transient val userRole: String? = null,
+    @kotlinx.serialization.Transient val userStatus: String? = null
 )
 
 @Serializable
@@ -137,7 +146,15 @@ data class SpaceMember(
     val joinedAt: Long = System.currentTimeMillis(),
     val status: String = "active" // "active", "pending", "left"
 )
-
+@Serializable
+data class CreateSpaceRequest(
+    val name: String,
+    val type: String,
+    val description: String? = null,
+    val creatorId: Int,
+    val partnerId: Int? = null, // [新增] 用于情侣空间
+    val coverColor: String = "#FF9800"
+)
 @Serializable
 data class GenericResponse(val success: Boolean, val message: String)
 
@@ -438,25 +455,266 @@ fun Application.configureRouting() {
             get {
                 val userId = call.request.queryParameters["userId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Query parameter 'userId' is required."))
                 try {
-                    val sql = "SELECT s.* FROM spaces s JOIN space_members sm ON s.id = sm.spaceId WHERE sm.userId = ? AND sm.status = 'active'"
-                    val spaces = executeQuery(sql, { setInt(1, userId) }) { rs -> Space(rs.getInt("id"), rs.getString("name"), rs.getString("type"), rs.getString("description"), rs.getInt("creatorId"), rs.getString("inviteCode"), rs.getString("coverColor"), rs.getLong("createdAt"), rs.getString("status"), rs.getLong("checkInIntervalSeconds")) }
+                    // [MODIFIED] The SQL query now also fetches the user's role and status for each space.
+                    val sql = """
+                        SELECT s.*, sm.role as userRole, sm.status as userStatus 
+                        FROM spaces s 
+                        JOIN space_members sm ON s.id = sm.spaceId 
+                        WHERE sm.userId = ? AND s.status = 'active'
+                    """
+                    val spaces = executeQuery(sql, { setInt(1, userId) }) { rs ->
+                        Space(
+                            id = rs.getInt("id"),
+                            name = rs.getString("name"),
+                            type = rs.getString("type"),
+                            description = rs.getString("description"),
+                            creatorId = rs.getInt("creatorId"),
+                            inviteCode = rs.getString("inviteCode"),
+                            coverColor = rs.getString("coverColor"),
+                            createdAt = rs.getLong("createdAt"),
+                            status = rs.getString("status"),
+                            checkInIntervalSeconds = rs.getLong("checkInIntervalSeconds"),
+                            // [ADDED] Populate the new dynamic fields
+                            userRole = rs.getString("userRole"),
+                            userStatus = rs.getString("userStatus")
+                        )
+                    }
                     call.respond(spaces)
                 } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "Database error")) }
             }
 
             post {
-                val space = call.receive<Space>()
+                val request = call.receive<CreateSpaceRequest>()
                 try {
                     var inviteCode: String
-                    do { inviteCode = Random.nextInt(100000, 999999).toString(); val codeExists = executeQuery("SELECT id FROM spaces WHERE inviteCode = ?", { setString(1, inviteCode) }) { it.getInt(1) }.isNotEmpty() } while (codeExists)
-                    val newSpaceId = executeInsert("INSERT INTO spaces (name, type, description, creatorId, inviteCode, coverColor, createdAt, status, checkInIntervalSeconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", {
-                        setString(1, space.name); setString(2, space.type); setString(3, space.description); setInt(4, space.creatorId); setString(5, inviteCode); setString(6, space.coverColor); setLong(7, System.currentTimeMillis()); setString(8, "active"); setLong(9, 0)
+                    do {
+                        inviteCode = Random.nextInt(100000, 999999).toString()
+                        val codeExists = executeQuery("SELECT id FROM spaces WHERE inviteCode = ?", { setString(1, inviteCode) }) { it.getInt(1) }.isNotEmpty()
+                    } while (codeExists)
+
+                    // --- 核心逻辑：根据空间类型处理 ---
+                    if (request.type == "couple") {
+                        val partnerId = request.partnerId ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "创建情侣空间必须指定伴侣ID"))
+                        val creatorId = request.creatorId
+
+                        // 检查双方是否已在其他情侣空间
+                        val creatorInSpace = executeQuery("SELECT s.id FROM spaces s JOIN space_members sm ON s.id = sm.spaceId WHERE sm.userId = ? AND s.type = 'couple' AND s.status = 'active'", { setInt(1, creatorId) }) { it.getInt(1) }.firstOrNull()
+                        if (creatorInSpace != null) return@post call.respond(HttpStatusCode.Conflict, GenericResponse(false, "您已在情侣空间中"))
+
+                        val partnerInSpace = executeQuery("SELECT s.id FROM spaces s JOIN space_members sm ON s.id = sm.spaceId WHERE sm.userId = ? AND s.type = 'couple' AND s.status = 'active'", { setInt(1, partnerId) }) { it.getInt(1) }.firstOrNull()
+                        if (partnerInSpace != null) return@post call.respond(HttpStatusCode.Conflict, GenericResponse(false, "对方已在情侣空间中"))
+
+                        // 开始事务
+                        connection?.autoCommit = false
+
+                        // 1. 创建空间
+                        val newSpaceId = executeInsert("INSERT INTO spaces (name, type, description, creatorId, inviteCode, coverColor, createdAt, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", {
+                            setString(1, request.name); setString(2, request.type); setString(3, request.description); setInt(4, creatorId); setString(5, inviteCode); setString(6, request.coverColor); setLong(7, System.currentTimeMillis()); setString(8, "active")
+                        })
+
+                        if (newSpaceId == -1) {
+                            connection?.rollback()
+                            return@post call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "创建空间失败"))
+                        }
+
+                        // 2. 查询双方昵称
+                        val creatorNickname = executeQuery("SELECT nickname FROM users WHERE uid = ?", { setInt(1, creatorId) }) { it.getString("nickname") }.firstOrNull() ?: "用户$creatorId"
+                        val partnerNickname = executeQuery("SELECT nickname FROM users WHERE uid = ?", { setInt(1, partnerId) }) { it.getString("nickname") }.firstOrNull() ?: "用户$partnerId"
+
+                        // 3. 添加双方为成员
+                        executeUpdate("INSERT INTO space_members (spaceId, userId, role, status, joinedAt, nickname) VALUES (?, ?, 'owner', 'active', ?, ?)", {
+                            setInt(1, newSpaceId); setInt(2, creatorId); setLong(3, System.currentTimeMillis()); setString(4, creatorNickname)
+                        })
+                        executeUpdate("INSERT INTO space_members (spaceId, userId, role, status, joinedAt, nickname) VALUES (?, ?, 'owner', 'active', ?, ?)", {
+                            setInt(1, newSpaceId); setInt(2, partnerId); setLong(3, System.currentTimeMillis()); setString(4, partnerNickname)
+                        })
+
+                        // 4. 更新双方用户表中的情侣关系状态
+                        executeUpdate("UPDATE users SET relationshipStatus = 'in_relationship', partnerId = ? WHERE uid = ?", {
+                            setInt(1, partnerId); setInt(2, creatorId)
+                        })
+                        executeUpdate("UPDATE users SET relationshipStatus = 'in_relationship', partnerId = ? WHERE uid = ?", {
+                            setInt(1, creatorId); setInt(2, partnerId)
+                        })
+
+                        // 5. (可选) 清理旧的或冲突的 couple 表记录 - 这里可以根据你的业务逻辑添加
+
+                        connection?.commit()
+
+                        val newSpace = Space(id = newSpaceId, name = request.name, type = request.type, description = request.description, creatorId = request.creatorId, inviteCode = inviteCode, coverColor = request.coverColor)
+                        call.respond(HttpStatusCode.Created, newSpace)
+
+                    } else { // family 或其他类型的空间
+                        val newSpaceId = executeInsert("INSERT INTO spaces (name, type, description, creatorId, inviteCode, coverColor, createdAt, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", {
+                            setString(1, request.name); setString(2, request.type); setString(3, request.description); setInt(4, request.creatorId); setString(5, inviteCode); setString(6, request.coverColor); setLong(7, System.currentTimeMillis()); setString(8, "active")
+                        })
+
+                        if (newSpaceId != -1) {
+                            // 查询创建者昵称
+                            val creatorNickname = executeQuery("SELECT nickname FROM users WHERE uid = ?", { setInt(1, request.creatorId) }) { it.getString("nickname") }.firstOrNull() ?: "用户${request.creatorId}"
+                            executeUpdate("INSERT INTO space_members (spaceId, userId, role, status, joinedAt, nickname) VALUES (?, ?, 'owner', 'active', ?, ?)", {
+                                setInt(1, newSpaceId); setInt(2, request.creatorId); setLong(3, System.currentTimeMillis()); setString(4, creatorNickname)
+                            })
+                            val newSpace = Space(id = newSpaceId, name = request.name, type = request.type, description = request.description, creatorId = request.creatorId, inviteCode = inviteCode, coverColor = request.coverColor)
+                            call.respond(HttpStatusCode.Created, newSpace)
+                        } else {
+                            call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "创建空间失败"))
+                        }
+                    }
+                } catch (e: Exception) {
+                    connection?.rollback()
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "未知错误"))
+                } finally {
+                    connection?.autoCommit = true
+                }
+            }
+
+            post("/join") {
+                val request = call.receive<JoinSpaceRequest>()
+
+                try {
+                    // 1. 验证邀请码是否存在且空间是活跃的
+                    val space = executeQuery(
+                        "SELECT * FROM spaces WHERE inviteCode = ? AND status = 'active' LIMIT 1",
+                        { setString(1, request.inviteCode) }
+                    ) { rs ->
+                        Space(rs.getInt("id"), rs.getString("name"), rs.getString("type"), rs.getString("description"), rs.getInt("creatorId"), rs.getString("inviteCode"), rs.getString("coverColor"), rs.getLong("createdAt"), rs.getString("status"), rs.getLong("checkInIntervalSeconds"))
+                    }.firstOrNull()
+
+                    if (space == null) {
+                        return@post call.respond(HttpStatusCode.NotFound, GenericResponse(false, "邀请码无效或空间已关闭"))
+                    }
+
+                    // 2. 检查用户是否已经是该空间的成员
+                    val existingMember = executeQuery(
+                        "SELECT status FROM space_members WHERE spaceId = ? AND userId = ? LIMIT 1",
+                        { setInt(1, space.id); setInt(2, request.userId) }
+                    ) { it.getString("status") }.firstOrNull()
+
+                    if (existingMember != null) {
+                        return@post when (existingMember) {
+                            "active" -> call.respond(HttpStatusCode.Conflict, GenericResponse(false, "您已经是该空间的成员"))
+                            "pending" -> call.respond(HttpStatusCode.Conflict, GenericResponse(false, "您的加入申请正在审核中，请勿重复提交"))
+                            else -> call.respond(HttpStatusCode.Conflict, GenericResponse(false, "您与该空间的状态异常，请联系管理员"))
+                        }
+                    }
+
+                    // 3. 根据空间类型处理加入逻辑
+                    when (space.type) {
+                        "couple" -> {
+                            // 检查情侣空间是否已满（服务器端核心逻辑）
+                            val memberCount = executeQuery("SELECT COUNT(*) FROM space_members WHERE spaceId = ? AND status = 'active'", { setInt(1, space.id) }) { it.getInt(1) }.first()
+                            if (memberCount >= 2) {
+                                return@post call.respond(HttpStatusCode.Conflict, GenericResponse(false, "该情侣空间已满员"))
+                            }
+                            // 查询用户昵称
+                            val userNickname = request.nickname ?: executeQuery("SELECT nickname FROM users WHERE uid = ?", { setInt(1, request.userId) }) { it.getString("nickname") }.firstOrNull() ?: "用户${request.userId}"
+                            // 对于情侣空间，通常需要更复杂的逻辑，比如检查双方关系，这里简化为直接加入
+                            executeUpdate("INSERT INTO space_members (spaceId, userId, role, status, joinedAt, nickname) VALUES (?, ?, 'owner', 'active', ?, ?)", {
+                                setInt(1, space.id); setInt(2, request.userId); setLong(3, System.currentTimeMillis()); setString(4, userNickname)
+                            })
+                        }
+                        "family" -> {
+                            // 查询用户昵称
+                            val userNickname = request.nickname ?: executeQuery("SELECT nickname FROM users WHERE uid = ?", { setInt(1, request.userId) }) { it.getString("nickname") }.firstOrNull() ?: "用户${request.userId}"
+                            // 家族空间需要管理员审核
+                            executeUpdate("INSERT INTO space_members (spaceId, userId, role, status, joinedAt, nickname) VALUES (?, ?, 'member', 'pending', ?, ?)", {
+                                setInt(1, space.id); setInt(2, request.userId); setLong(3, System.currentTimeMillis()); setString(4, userNickname)
+                            })
+                            return@post call.respond(HttpStatusCode.OK, GenericResponse(true, "加入请求已发送，等待管理员审核"))
+                        }
+                        else -> {
+                            // 查询用户昵称
+                            val userNickname = request.nickname ?: executeQuery("SELECT nickname FROM users WHERE uid = ?", { setInt(1, request.userId) }) { it.getString("nickname") }.firstOrNull() ?: "用户${request.userId}"
+                            // 其他类型的空间，默认直接加入
+                            executeUpdate("INSERT INTO space_members (spaceId, userId, role, status, joinedAt, nickname) VALUES (?, ?, 'member', 'active', ?, ?)", {
+                                setInt(1, space.id); setInt(2, request.userId); setLong(3, System.currentTimeMillis()); setString(4, userNickname)
+                            })
+                        }
+                    }
+
+                    // 4. 成功加入，返回加入的空间信息
+                    call.respond(HttpStatusCode.OK, space)
+
+                } catch (e: Exception) {
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "处理加入请求时发生未知错误"))
+                }
+            }
+
+            // --- Space Member Management Routes ---
+            post("/members/approve/{memberId}") {
+                val memberId = call.parameters["memberId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid member ID"))
+                try {
+                    // 检查成员是否存在且状态为 pending
+                    val member = executeQuery("SELECT * FROM space_members WHERE id = ?", { setInt(1, memberId) }) { rs ->
+                        Triple(rs.getInt("spaceId"), rs.getInt("userId"), rs.getString("status"))
+                    }.firstOrNull()
+
+                    if (member == null) {
+                        return@post call.respond(HttpStatusCode.NotFound, GenericResponse(false, "成员不存在"))
+                    }
+
+                    if (member.third != "pending") {
+                        return@post call.respond(HttpStatusCode.Conflict, GenericResponse(false, "该成员状态不是待审核"))
+                    }
+
+                    // 更新成员状态为 active
+                    executeUpdate("UPDATE space_members SET status = 'active' WHERE id = ?", { setInt(1, memberId) })
+                    call.respond(HttpStatusCode.OK, GenericResponse(true, "成员已通过审核"))
+                } catch (e: Exception) {
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "审核失败"))
+                }
+            }
+
+            post("/members/reject/{memberId}") {
+                val memberId = call.parameters["memberId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid member ID"))
+                try {
+                    // 删除待审核的成员记录
+                    val deletedRows = executeUpdate("DELETE FROM space_members WHERE id = ? AND status = 'pending'", { setInt(1, memberId) })
+                    if (deletedRows > 0) {
+                        call.respond(HttpStatusCode.OK, GenericResponse(true, "已拒绝该成员的加入申请"))
+                    } else {
+                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "成员不存在或状态不是待审核"))
+                    }
+                } catch (e: Exception) {
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "拒绝失败"))
+                }
+            }
+
+            delete("/members/{memberId}") {
+                val memberId = call.parameters["memberId"]?.toIntOrNull() ?: return@delete call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid member ID"))
+                try {
+                    // 删除成员记录
+                    val deletedRows = executeUpdate("DELETE FROM space_members WHERE id = ?", { setInt(1, memberId) })
+                    if (deletedRows > 0) {
+                        call.respond(HttpStatusCode.OK, GenericResponse(true, "成员已移除"))
+                    } else {
+                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "成员不存在"))
+                    }
+                } catch (e: Exception) {
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "移除失败"))
+                }
+            }
+
+            post("/leave/{spaceId}") {
+                val spaceId = call.parameters["spaceId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid space ID"))
+                val req = call.receive<Map<String, Int>>()
+                val userId = req["userId"] ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Missing userId"))
+                
+                try {
+                    // 删除用户的成员记录
+                    val deletedRows = executeUpdate("DELETE FROM space_members WHERE spaceId = ? AND userId = ?", { 
+                        setInt(1, spaceId)
+                        setInt(2, userId)
                     })
-                    if (newSpaceId != -1) {
-                        executeUpdate("INSERT INTO space_members (spaceId, userId, role, status, joinedAt) VALUES (?, ?, 'owner', 'active', ?)", { setInt(1, newSpaceId); setInt(2, space.creatorId); setLong(3, System.currentTimeMillis()) })
-                        call.respond(HttpStatusCode.Created, space.copy(id = newSpaceId, inviteCode = inviteCode))
-                    } else call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "Failed to create space."))
-                } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "Database error on space creation")) }
+                    if (deletedRows > 0) {
+                        call.respond(HttpStatusCode.OK, GenericResponse(true, "已离开空间"))
+                    } else {
+                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "您不是该空间的成员"))
+                    }
+                } catch (e: Exception) {
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "离开空间失败"))
+                }
             }
         }
 
