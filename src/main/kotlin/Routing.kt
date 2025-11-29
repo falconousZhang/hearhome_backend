@@ -13,6 +13,12 @@ import java.sql.ResultSet
 import java.sql.Statement
 import kotlin.random.Random
 
+// =============== 工具：本地 SHA-256（避免额外依赖） ===============
+private fun sha256(s: String): String {
+    val md = java.security.MessageDigest.getInstance("SHA-256")
+    return md.digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
+}
+
 // ---------------------------------------------------------------------------------
 // --- 1. 数据传输对象 (Data Transfer Objects - DTOs)
 // ---------------------------------------------------------------------------------
@@ -168,6 +174,23 @@ data class SecurityQuestionResponse(val question: String)
 @Serializable
 data class LikeRequest(val userId: Int)
 
+// === 个人中心 / 登录页修改用 ===
+@Serializable
+data class UpdatePasswordRequest(
+    val email: String,
+    val oldPassword: String,
+    val securityAnswer: String,
+    val newPassword: String
+)
+
+@Serializable
+data class UpdateSecurityQuestionRequest(
+    val email: String,
+    val password: String,
+    val question: String,
+    val answer: String
+)
+
 // ---------------------------------------------------------------------------------
 // --- 2. 主路由配置
 // ---------------------------------------------------------------------------------
@@ -201,8 +224,8 @@ fun Application.configureRouting() {
     // --- 数据库操作辅助函数 ---
     fun <T> executeQuery(sql: String, setup: java.sql.PreparedStatement.() -> Unit, mapper: (ResultSet) -> T): List<T> {
         val list = mutableListOf<T>()
-        if (connection == null || connection.isClosed) throw Exception("Database service is unavailable.")
-        connection.prepareStatement(sql).use { statement ->
+        if (connection == null || connection!!.isClosed) throw Exception("Database service is unavailable.")
+        connection!!.prepareStatement(sql).use { statement ->
             statement.setup()
             statement.executeQuery().use { rs -> while (rs.next()) { list.add(mapper(rs)) } }
         }
@@ -210,16 +233,16 @@ fun Application.configureRouting() {
     }
 
     fun executeUpdate(sql: String, setup: java.sql.PreparedStatement.() -> Unit): Int {
-        if (connection == null || connection.isClosed) throw Exception("Database service is unavailable.")
-        connection.prepareStatement(sql).use { statement ->
+        if (connection == null || connection!!.isClosed) throw Exception("Database service is unavailable.")
+        connection!!.prepareStatement(sql).use { statement ->
             statement.setup()
             return statement.executeUpdate()
         }
     }
 
     fun executeInsert(sql: String, setup: java.sql.PreparedStatement.() -> Unit): Int {
-        if (connection == null || connection.isClosed) throw Exception("Database service is unavailable.")
-        connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS).use { statement ->
+        if (connection == null || connection!!.isClosed) throw Exception("Database service is unavailable.")
+        connection!!.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS).use { statement ->
             statement.setup()
             statement.executeUpdate()
             statement.generatedKeys.use { if (it.next()) return it.getInt(1) }
@@ -241,8 +264,11 @@ fun Application.configureRouting() {
                         return@post call.respond(HttpStatusCode.Conflict, GenericResponse(false, "This email is already registered."))
                     }
 
+                    // 若前端传的是明文答案，这里统一转哈希；若已是 64 位十六进制，则保持
+                    val answerHash = if (user.secAnswerHash.matches(Regex("^[0-9a-fA-F]{64}$"))) user.secAnswerHash else sha256(user.secAnswerHash)
+
                     val newId = executeInsert("INSERT INTO users (email, password, nickname, gender, avatarColor, relationshipStatus, secQuestion, secAnswerHash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", {
-                        setString(1, user.email); setString(2, user.password); setString(3, user.nickname); setString(4, user.gender); setString(5, user.avatarColor); setString(6, "single"); setString(7, user.secQuestion); setString(8, user.secAnswerHash)
+                        setString(1, user.email); setString(2, user.password); setString(3, user.nickname); setString(4, user.gender); setString(5, user.avatarColor); setString(6, "single"); setString(7, user.secQuestion); setString(8, answerHash)
                     })
 
                     if (newId != -1) call.respond(HttpStatusCode.Created, user.copy(uid = newId, password = ""))
@@ -263,7 +289,7 @@ fun Application.configureRouting() {
                         User(
                             uid = rs.getInt("uid"),
                             email = rs.getString("email"),
-                            password = "", // 关键：绝不将密码返回给客户端
+                            password = "",
                             nickname = rs.getString("nickname"),
                             gender = rs.getString("gender"),
                             avatarColor = rs.getString("avatarColor"),
@@ -272,11 +298,7 @@ fun Application.configureRouting() {
                         )
                     }.firstOrNull()
 
-                    if (user != null) {
-                        call.respond(user)
-                    } else {
-                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "User not found"))
-                    }
+                    if (user != null) call.respond(user) else call.respond(HttpStatusCode.NotFound, GenericResponse(false, "User not found"))
                 } catch (e: Exception) {
                     call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString()))
                 }
@@ -290,6 +312,141 @@ fun Application.configureRouting() {
                     }.firstOrNull()
                     if (user != null) call.respond(user) else call.respond(HttpStatusCode.Unauthorized, GenericResponse(false, "Invalid email or password."))
                 } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
+            }
+
+            // ===== 找回密码：步骤1 取密保问题 =====
+            post("/reset-question") {
+                try {
+                    val req = call.receive<ResetQuestionRequest>()
+                    val question = executeQuery(
+                        "SELECT secQuestion FROM users WHERE email = ?",
+                        { setString(1, req.email.trim()) }
+                    ) { rs -> rs.getString("secQuestion") }
+                        .firstOrNull()
+                        ?: return@post call.respond(HttpStatusCode.NotFound, GenericResponse(false, "该邮箱未注册"))
+
+                    if (question.isNullOrBlank()) {
+                        return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "该账号未设置密保问题"))
+                    }
+                    call.respond(SecurityQuestionResponse(question = question))
+                } catch (e: Exception) {
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "服务器错误"))
+                }
+            }
+
+            // ===== 找回密码：步骤2 校验答案并重置 =====
+            post("/reset-password") {
+                try {
+                    val req = call.receive<ResetPasswordRequest>()
+                    val hashInDb = executeQuery(
+                        "SELECT secAnswerHash FROM users WHERE email = ?",
+                        { setString(1, req.email.trim()) }
+                    ) { rs -> rs.getString("secAnswerHash") }
+                        .firstOrNull()
+                        ?: return@post call.respond(HttpStatusCode.NotFound, GenericResponse(false, "该邮箱未注册"))
+
+                    val ok = sha256(req.answer.trim()) == hashInDb || req.answer.trim() == hashInDb
+                    if (!ok) return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "密保答案不正确"))
+
+                    val updated = executeUpdate(
+                        "UPDATE users SET password = ? WHERE email = ?",
+                        { setString(1, req.newPassword); setString(2, req.email.trim()) }
+                    )
+                    if (updated > 0) call.respond(HttpStatusCode.OK, GenericResponse(true, "密码已重置"))
+                    else call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "密码重置失败"))
+                } catch (e: Exception) {
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "服务器错误"))
+                }
+            }
+
+            // ===== 个人中心：修改密码 =====
+            post("/update-password") {
+                val req: UpdatePasswordRequest = when {
+                    call.request.contentType().match(ContentType.Application.Json) -> call.receive()
+                    else -> {
+                        val p = call.receiveParameters()
+                        UpdatePasswordRequest(
+                            email = p["email"] ?: "",
+                            oldPassword = p["oldPassword"] ?: "",
+                            securityAnswer = p["securityAnswer"] ?: "",
+                            newPassword = p["newPassword"] ?: ""
+                        )
+                    }
+                }
+
+                try {
+                    val email = req.email.trim()
+                    if (email.isBlank() || req.oldPassword.isBlank() || req.securityAnswer.isBlank() || req.newPassword.isBlank()) {
+                        return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "所有字段均不能为空"))
+                    }
+
+                    val row = executeQuery(
+                        "SELECT password, secAnswerHash FROM users WHERE email = ?",
+                        { setString(1, email) }
+                    ) { rs -> rs.getString("password") to (rs.getString("secAnswerHash") ?: "") }
+                        .firstOrNull()
+                        ?: return@post call.respond(HttpStatusCode.NotFound, GenericResponse(false, "User not found"))
+
+                    val (dbPwd, dbAnsHash) = row
+                    if (dbPwd != req.oldPassword) return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "旧密码不正确"))
+
+                    val ansOk = (sha256(req.securityAnswer.trim()) == dbAnsHash) || (req.securityAnswer.trim() == dbAnsHash)
+                    if (!ansOk) return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "安全问题回答错误"))
+
+                    val updated = executeUpdate(
+                        "UPDATE users SET password = ? WHERE email = ?",
+                        { setString(1, req.newPassword); setString(2, email) }
+                    )
+                    if (updated > 0) call.respond(HttpStatusCode.OK, GenericResponse(true, "密码更新成功"))
+                    else call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "密码更新失败"))
+                } catch (e: Exception) {
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "服务器错误"))
+                }
+            }
+
+            // ===== 个人中心：设置/修改密保 =====
+            post("/update-security-question") {
+                val req: UpdateSecurityQuestionRequest = when {
+                    call.request.contentType().match(ContentType.Application.Json) -> call.receive()
+                    else -> {
+                        val p = call.receiveParameters()
+                        UpdateSecurityQuestionRequest(
+                            email = p["email"] ?: "",
+                            password = p["password"] ?: "",
+                            question = p["question"] ?: "",
+                            answer = p["answer"] ?: ""
+                        )
+                    }
+                }
+
+                try {
+                    val email = req.email.trim()
+                    if (email.isBlank() || req.password.isBlank() || req.question.isBlank() || req.answer.isBlank()) {
+                        return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "密码、问题和答案均不能为空"))
+                    }
+
+                    val dbPwd = executeQuery(
+                        "SELECT password FROM users WHERE email = ?",
+                        { setString(1, email) }
+                    ) { rs -> rs.getString("password") }
+                        .firstOrNull()
+                        ?: return@post call.respond(HttpStatusCode.NotFound, GenericResponse(false, "User not found"))
+
+                    if (dbPwd != req.password) return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "当前密码不正确"))
+
+                    val updated = executeUpdate(
+                        "UPDATE users SET secQuestion = ?, secAnswerHash = ? WHERE email = ?",
+                        {
+                            setString(1, req.question.trim())
+                            setString(2, sha256(req.answer.trim()))
+                            setString(3, email)
+                        }
+                    )
+                    if (updated > 0) call.respond(HttpStatusCode.OK, GenericResponse(true, "私密问题更新成功"))
+                    else call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "私密问题更新失败"))
+                } catch (e: Exception) {
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "服务器错误"))
+                }
             }
         }
 
@@ -596,9 +753,7 @@ fun Application.configureRouting() {
             delete("/{id}") {
                 val id = call.parameters["id"]?.toIntOrNull() ?: return@delete call.respond(HttpStatusCode.BadRequest)
                 try {
-                    // 直接通过好友关系ID删除
-                    val deletedRows = executeUpdate("DELETE FROM friends WHERE id = ?", { setInt(1, id
-                    ) })
+                    val deletedRows = executeUpdate("DELETE FROM friends WHERE id = ?", { setInt(1, id) })
                     if (deletedRows > 0) {
                         call.respond(HttpStatusCode.OK, GenericResponse(true, "Friend deleted."))
                     } else {
