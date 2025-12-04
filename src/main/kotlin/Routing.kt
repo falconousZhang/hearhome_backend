@@ -2,7 +2,12 @@ package com.example.plugins
 
 import com.example.*
 import io.ktor.http.*
+import io.ktor.http.content.PartData
+import io.ktor.http.content.forEachPart
+import io.ktor.http.content.streamProvider
 import io.ktor.server.application.*
+import io.ktor.server.http.content.files
+import io.ktor.server.http.content.static
 import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
@@ -12,6 +17,8 @@ import java.sql.DriverManager
 import java.sql.ResultSet
 import java.sql.Statement
 import kotlin.random.Random
+import java.io.File
+import io.ktor.http.content.*
 
 // =============== 工具：本地 SHA-256（避免额外依赖） ===============
 private fun sha256(s: String): String {
@@ -87,7 +94,8 @@ data class Message(
     val id: Int = 0,
     val senderId: Int,
     val receiverId: Int,
-    val content: String,
+    val content: String? = null,
+    val imageUrl: String? = null,
     val timestamp: Long,
     val isRead: Boolean = false
 )
@@ -110,6 +118,7 @@ data class SpacePost(
     val spaceId: Int,
     val authorId: Int,
     val content: String,
+    val images: String? = null,
     val location: String? = null,
     val timestamp: Long = System.currentTimeMillis(),
     val likeCount: Int = 0,
@@ -254,6 +263,47 @@ fun Application.configureRouting() {
     routing {
         get("/") { call.respondText("Welcome to HearHome App Backend!") }
 
+        post("/upload/image") {
+            try {
+                val multipart = call.receiveMultipart()
+                var imageUrl: String? = null
+
+                multipart.forEachPart { part ->
+                    if (part is PartData.FileItem) {
+                        val originalFileName = part.originalFileName ?: "image_${System.currentTimeMillis()}.jpg"
+                        val fileName = "${System.currentTimeMillis()}_$originalFileName"
+
+                        val uploadDir = File("uploads")
+                        if (!uploadDir.exists()) uploadDir.mkdirs()
+
+                        val file = File(uploadDir, fileName)
+
+                        part.streamProvider().use { input ->
+                            file.outputStream().buffered().use { output ->
+                                input.copyTo(output)
+                            }
+                        }
+
+                        val baseUrl = "http://${call.request.host()}:${call.request.port()}"
+                        imageUrl = "$baseUrl/uploads/$fileName"
+                    }
+                    part.dispose()
+                }
+
+                if (imageUrl == null)
+                    call.respond(HttpStatusCode.BadRequest, mapOf("error" to "No file found"))
+                else
+                    call.respond(mapOf("imageUrl" to imageUrl))
+
+            } catch (e: Exception) {
+                call.respond(HttpStatusCode.InternalServerError, mapOf("error" to e.message))
+            }
+        }
+
+        // 静态资源访问
+        static("/uploads") {
+            files("uploads")
+        }
         // --- User & Auth Routes ---
         route("/users") {
             post("/register") {
@@ -826,7 +876,19 @@ fun Application.configureRouting() {
                 val spaceId = call.parameters["spaceId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest)
                 try {
                     val posts = executeQuery("SELECT * FROM space_posts WHERE spaceId = ? AND status = 'normal' ORDER BY timestamp DESC", { setInt(1, spaceId) }) { rs ->
-                        SpacePost(rs.getInt("id"), rs.getInt("spaceId"), rs.getInt("authorId"), rs.getString("content"), rs.getString("location"), rs.getLong("timestamp"), rs.getInt("likeCount"), rs.getInt("commentCount"), rs.getString("status"))
+                        // 在这里添加 images 字段
+                        SpacePost(
+                            id = rs.getInt("id"),
+                            spaceId = rs.getInt("spaceId"),
+                            authorId = rs.getInt("authorId"),
+                            content = rs.getString("content"),
+                            images = rs.getString("images"), // 读取 images 字段
+                            location = rs.getString("location"),
+                            timestamp = rs.getLong("timestamp"),
+                            likeCount = rs.getInt("likeCount"),
+                            commentCount = rs.getInt("commentCount"),
+                            status = rs.getString("status")
+                        )
                     }
                     call.respond(posts)
                 } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
@@ -834,8 +896,14 @@ fun Application.configureRouting() {
             post {
                 val post = call.receive<SpacePost>()
                 try {
-                    val newId = executeInsert("INSERT INTO space_posts (spaceId, authorId, content, location, timestamp) VALUES (?, ?, ?, ?, ?)", {
-                        setInt(1, post.spaceId); setInt(2, post.authorId); setString(3, post.content); setString(4, post.location); setLong(5, System.currentTimeMillis())
+                    // 在 SQL 语句中添加 images
+                    val newId = executeInsert("INSERT INTO space_posts (spaceId, authorId, content, images, location, timestamp) VALUES (?, ?, ?, ?, ?, ?)", {
+                        setInt(1, post.spaceId)
+                        setInt(2, post.authorId)
+                        setString(3, post.content)
+                        setString(4, post.images) // 设置 images 的值
+                        setString(5, post.location)
+                        setLong(6, System.currentTimeMillis())
                     })
                     if (newId != -1) call.respond(HttpStatusCode.Created, post.copy(id = newId))
                     else call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "Failed to create post."))
@@ -927,21 +995,41 @@ fun Application.configureRouting() {
 
         // --- Message Routes ---
         route("/messages") {
+            // --- (修改) GET /{userId1}/{userId2} ---
             get("/{userId1}/{userId2}") {
                 val userId1 = call.parameters["userId1"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest)
                 val userId2 = call.parameters["userId2"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest)
                 try {
                     val messages = executeQuery("SELECT * FROM messages WHERE (senderId = ? AND receiverId = ?) OR (senderId = ? AND receiverId = ?) ORDER BY timestamp ASC", {
                         setInt(1, userId1); setInt(2, userId2); setInt(3, userId2); setInt(4, userId1)
-                    }) { rs -> Message(rs.getInt("id"), rs.getInt("senderId"), rs.getInt("receiverId"), rs.getString("content"), rs.getLong("timestamp"), rs.getBoolean("isRead")) }
+                    }) { rs ->
+                        // 在这里添加 imageUrl
+                        Message(
+                            id = rs.getInt("id"),
+                            senderId = rs.getInt("senderId"),
+                            receiverId = rs.getInt("receiverId"),
+                            content = rs.getString("content"),
+                            imageUrl = rs.getString("imageUrl"), // 读取 imageUrl 字段
+                            timestamp = rs.getLong("timestamp"),
+                            isRead = rs.getBoolean("isRead")
+                        )
+                    }
                     call.respond(messages)
                 } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
             }
+
+            // --- (修改) POST / ---
             post {
                 val message = call.receive<Message>()
                 try {
-                    val newId = executeInsert("INSERT INTO messages (senderId, receiverId, content, timestamp, isRead) VALUES (?, ?, ?, ?, ?)", {
-                        setInt(1, message.senderId); setInt(2, message.receiverId); setString(3, message.content); setLong(4, System.currentTimeMillis()); setBoolean(5, false)
+                    // 在 SQL 语句中添加 imageUrl
+                    val newId = executeInsert("INSERT INTO messages (senderId, receiverId, content, imageUrl, timestamp, isRead) VALUES (?, ?, ?, ?, ?, ?)", {
+                        setInt(1, message.senderId)
+                        setInt(2, message.receiverId)
+                        setString(3, message.content)
+                        setString(4, message.imageUrl) // 设置 imageUrl 的值
+                        setLong(5, System.currentTimeMillis())
+                        setBoolean(6, false)
                     })
                     if (newId != -1) call.respond(HttpStatusCode.Created, message.copy(id = newId))
                     else call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "Failed to send message."))
