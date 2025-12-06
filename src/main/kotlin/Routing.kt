@@ -145,6 +145,52 @@ data class PostLike(
     val timestamp: Long = System.currentTimeMillis()
 )
 
+/**
+ * 动态提醒实体 - 用于 @提醒 功能
+ * 
+ * 业务逻辑：
+ * 1. 发布动态时，发布者可以选择提醒特定用户查看
+ * 2. 被提醒用户可以选择"已读"（接受打卡）或"忽略"（拒绝打卡）
+ * 3. 如果超过设定时间未响应，状态变为 expired
+ * 
+ * 状态说明：
+ * - pending: 待响应，用户尚未操作
+ * - viewed: 已读，用户选择了"已读"表示接受打卡
+ * - ignored: 忽略，用户选择了"忽略"表示拒绝打卡
+ * - expired: 已超时，用户在规定时间内未响应
+ */
+@Serializable
+data class PostMention(
+    val id: Int = 0,
+    val postId: Int,
+    val mentionedUserId: Int,
+    val mentionerUserId: Int,
+    val timeoutSeconds: Long,
+    val createdAt: Long = System.currentTimeMillis(),
+    val viewedAt: Long? = null,
+    val lastNotifiedAt: Long? = null,
+    val status: String = "pending" // pending, viewed, ignored, expired
+)
+
+/**
+ * PostMention 的创建请求 DTO
+ */
+@Serializable
+data class CreatePostMentionRequest(
+    val postId: Int,
+    val mentionedUserIds: List<Int>, // 可以批量@多人
+    val mentionerUserId: Int,
+    val timeoutSeconds: Long
+)
+
+/**
+ * PostMention 的更新超时时间请求 DTO
+ */
+@Serializable
+data class UpdateMentionTimeoutRequest(
+    val timeoutSeconds: Long
+)
+
 @Serializable
 data class SpaceMember(
     val id: Int = 0,
@@ -766,6 +812,81 @@ fun Application.configureRouting() {
                     call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "离开空间失败"))
                 }
             }
+
+            // --- 打卡间隔设置 ---
+            // 更新空间的打卡间隔时间
+            put("/{spaceId}/checkin-interval") {
+                val spaceId = call.parameters["spaceId"]?.toIntOrNull() ?: return@put call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid space ID"))
+                val req = call.receive<Map<String, Long>>()
+                val checkInIntervalSeconds = req["checkInIntervalSeconds"] ?: return@put call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Missing checkInIntervalSeconds"))
+                
+                try {
+                    val updatedRows = executeUpdate(
+                        "UPDATE spaces SET checkInIntervalSeconds = ? WHERE id = ?",
+                        { setLong(1, checkInIntervalSeconds); setInt(2, spaceId) }
+                    )
+                    if (updatedRows > 0) {
+                        call.respond(HttpStatusCode.OK, GenericResponse(true, "打卡间隔已更新"))
+                    } else {
+                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "空间不存在"))
+                    }
+                } catch (e: Exception) {
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "更新失败"))
+                }
+            }
+            
+            // 获取空间的打卡间隔时间
+            get("/{spaceId}/checkin-interval") {
+                val spaceId = call.parameters["spaceId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid space ID"))
+                
+                try {
+                    val interval = executeQuery(
+                        "SELECT checkInIntervalSeconds FROM spaces WHERE id = ?",
+                        { setInt(1, spaceId) }
+                    ) { it.getLong("checkInIntervalSeconds") }.firstOrNull()
+                    
+                    if (interval != null) {
+                        call.respond(mapOf("checkInIntervalSeconds" to interval))
+                    } else {
+                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "空间不存在"))
+                    }
+                } catch (e: Exception) {
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "查询失败"))
+                }
+            }
+            
+            // 获取空间详情（包含打卡间隔）
+            get("/{spaceId}") {
+                val spaceId = call.parameters["spaceId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid space ID"))
+                
+                try {
+                    val space = executeQuery(
+                        "SELECT * FROM spaces WHERE id = ?",
+                        { setInt(1, spaceId) }
+                    ) { rs ->
+                        Space(
+                            id = rs.getInt("id"),
+                            name = rs.getString("name"),
+                            type = rs.getString("type"),
+                            description = rs.getString("description"),
+                            creatorId = rs.getInt("creatorId"),
+                            inviteCode = rs.getString("inviteCode"),
+                            coverColor = rs.getString("coverColor"),
+                            createdAt = rs.getLong("createdAt"),
+                            status = rs.getString("status"),
+                            checkInIntervalSeconds = rs.getLong("checkInIntervalSeconds")
+                        )
+                    }.firstOrNull()
+                    
+                    if (space != null) {
+                        call.respond(space)
+                    } else {
+                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "空间不存在"))
+                    }
+                } catch (e: Exception) {
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "查询失败"))
+                }
+            }
         }
 
         // --- Friend Routes ---
@@ -838,14 +959,85 @@ fun Application.configureRouting() {
                 val requestId = call.parameters["requestId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest)
                 try {
                     connection?.autoCommit = false
+
+                    // 1. 更新情侣请求状态
                     executeUpdate("UPDATE couples SET status = 'accepted' WHERE id = ?", { setInt(1, requestId) })
-                    val couple = executeQuery("SELECT requesterId, partnerId FROM couples WHERE id = ?", { setInt(1, requestId) }) { rs -> rs.getInt("requesterId") to rs.getInt("partnerId") }.first()
-                    executeUpdate("UPDATE users SET relationshipStatus = 'in_relationship', partnerId = ? WHERE uid = ?", { setInt(1, couple.second); setInt(2, couple.first) })
-                    executeUpdate("UPDATE users SET relationshipStatus = 'in_relationship', partnerId = ? WHERE uid = ?", { setInt(1, couple.first); setInt(2, couple.second) })
+
+                    // 2. 获取双方 ID
+                    val couple = executeQuery("SELECT requesterId, partnerId FROM couples WHERE id = ?", { setInt(1, requestId) }) { rs ->
+                        rs.getInt("requesterId") to rs.getInt("partnerId")
+                    }.first()
+                    val requesterId = couple.first
+                    val partnerId = couple.second
+
+                    // 3. 更新双方用户的情侣状态
+                    executeUpdate("UPDATE users SET relationshipStatus = 'in_relationship', partnerId = ? WHERE uid = ?", {
+                        setInt(1, partnerId); setInt(2, requesterId)
+                    })
+                    executeUpdate("UPDATE users SET relationshipStatus = 'in_relationship', partnerId = ? WHERE uid = ?", {
+                        setInt(1, requesterId); setInt(2, partnerId)
+                    })
+
+                    // 4. 检查是否已有情侣空间
+                    val existingCoupleSpace = executeQuery(
+                        """SELECT s.id FROM spaces s
+                           JOIN space_members sm1 ON s.id = sm1.spaceId AND sm1.userId = ?
+                           JOIN space_members sm2 ON s.id = sm2.spaceId AND sm2.userId = ?
+                           WHERE s.type = 'couple' AND s.status = 'active' LIMIT 1""",
+                        { setInt(1, requesterId); setInt(2, partnerId) }
+                    ) { it.getInt("id") }.firstOrNull()
+
+                    if (existingCoupleSpace == null) {
+                        // 5. 自动创建情侣空间
+                        var inviteCode: String
+                        do {
+                            inviteCode = kotlin.random.Random.nextInt(100000, 999999).toString()
+                            val codeExists = executeQuery("SELECT id FROM spaces WHERE inviteCode = ?", { setString(1, inviteCode) }) { it.getInt(1) }.isNotEmpty()
+                        } while (codeExists)
+
+                        // 获取双方昵称
+                        val requesterNickname = executeQuery("SELECT nickname FROM users WHERE uid = ?", { setInt(1, requesterId) }) { it.getString("nickname") }.firstOrNull() ?: "用户$requesterId"
+                        val partnerNickname = executeQuery("SELECT nickname FROM users WHERE uid = ?", { setInt(1, partnerId) }) { it.getString("nickname") }.firstOrNull() ?: "用户$partnerId"
+
+                        // 创建空间
+                        val spaceName = "${requesterNickname}和${partnerNickname}的情侣空间"
+                        val newSpaceId = executeInsert(
+                            "INSERT INTO spaces (name, type, description, creatorId, inviteCode, coverColor, createdAt, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            {
+                                setString(1, spaceName)
+                                setString(2, "couple")
+                                setString(3, "由情侣关系自动创建")
+                                setInt(4, requesterId)
+                                setString(5, inviteCode)
+                                setString(6, "#FF69B4") // 粉色
+                                setLong(7, System.currentTimeMillis())
+                                setString(8, "active")
+                            }
+                        )
+
+                        if (newSpaceId != -1) {
+                            // 添加双方为空间成员
+                            executeUpdate(
+                                "INSERT INTO space_members (spaceId, userId, role, status, joinedAt, nickname) VALUES (?, ?, 'owner', 'active', ?, ?)",
+                                { setInt(1, newSpaceId); setInt(2, requesterId); setLong(3, System.currentTimeMillis()); setString(4, requesterNickname) }
+                            )
+                            executeUpdate(
+                                "INSERT INTO space_members (spaceId, userId, role, status, joinedAt, nickname) VALUES (?, ?, 'owner', 'active', ?, ?)",
+                                { setInt(1, newSpaceId); setInt(2, partnerId); setLong(3, System.currentTimeMillis()); setString(4, partnerNickname) }
+                            )
+                            log.info("Auto-created couple space $newSpaceId for users $requesterId and $partnerId")
+                        }
+                    }
+
                     connection?.commit()
                     call.respond(HttpStatusCode.OK, GenericResponse(true, "Couple request accepted."))
-                } catch (e: Exception) { connection?.rollback(); call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString()))
-                } finally { connection?.autoCommit = true }
+                } catch (e: Exception) {
+                    connection?.rollback()
+                    log.error("Failed to accept couple request: ${e.message}")
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString()))
+                } finally {
+                    connection?.autoCommit = true
+                }
             }
             post("/reject/{requestId}") {
                 val requestId = call.parameters["requestId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest)
@@ -957,6 +1149,267 @@ fun Application.configureRouting() {
                     connection?.rollback()
                     call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString()))
                 } finally { connection?.autoCommit = true }
+            }
+        }
+
+        // --- Post Mention (@提醒) Routes ---
+        route("/mentions") {
+            // 创建提醒 - 可批量创建
+            post {
+                val request = call.receive<CreatePostMentionRequest>()
+                try {
+                    val currentTime = System.currentTimeMillis()
+                    val createdMentions = mutableListOf<PostMention>()
+                    
+                    connection?.autoCommit = false
+                    
+                    for (userId in request.mentionedUserIds) {
+                        // 检查是否已存在相同的提醒
+                        val existing = executeQuery(
+                            "SELECT id FROM post_mentions WHERE postId = ? AND mentionedUserId = ?",
+                            { setInt(1, request.postId); setInt(2, userId) }
+                        ) { it.getInt("id") }.firstOrNull()
+                        
+                        if (existing == null) {
+                            val newId = executeInsert(
+                                "INSERT INTO post_mentions (postId, mentionedUserId, mentionerUserId, timeoutSeconds, createdAt, status) VALUES (?, ?, ?, ?, ?, ?)",
+                                {
+                                    setInt(1, request.postId)
+                                    setInt(2, userId)
+                                    setInt(3, request.mentionerUserId)
+                                    setLong(4, request.timeoutSeconds)
+                                    setLong(5, currentTime)
+                                    setString(6, "pending")
+                                }
+                            )
+                            if (newId != -1) {
+                                createdMentions.add(PostMention(
+                                    id = newId,
+                                    postId = request.postId,
+                                    mentionedUserId = userId,
+                                    mentionerUserId = request.mentionerUserId,
+                                    timeoutSeconds = request.timeoutSeconds,
+                                    createdAt = currentTime
+                                ))
+                            }
+                        }
+                    }
+                    
+                    connection?.commit()
+                    call.respond(HttpStatusCode.Created, createdMentions)
+                } catch (e: Exception) {
+                    connection?.rollback()
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString()))
+                } finally { connection?.autoCommit = true }
+            }
+            
+            // 获取用户收到的所有提醒
+            get("/user/{userId}") {
+                val userId = call.parameters["userId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid user ID"))
+                try {
+                    val mentions = executeQuery(
+                        "SELECT * FROM post_mentions WHERE mentionedUserId = ? ORDER BY createdAt DESC",
+                        { setInt(1, userId) }
+                    ) { rs ->
+                        PostMention(
+                            id = rs.getInt("id"),
+                            postId = rs.getInt("postId"),
+                            mentionedUserId = rs.getInt("mentionedUserId"),
+                            mentionerUserId = rs.getInt("mentionerUserId"),
+                            timeoutSeconds = rs.getLong("timeoutSeconds"),
+                            createdAt = rs.getLong("createdAt"),
+                            viewedAt = rs.getLong("viewedAt").takeIf { !rs.wasNull() },
+                            lastNotifiedAt = rs.getLong("lastNotifiedAt").takeIf { !rs.wasNull() },
+                            status = rs.getString("status")
+                        )
+                    }
+                    call.respond(mentions)
+                } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
+            }
+            
+            // 获取用户的待处理提醒
+            get("/user/{userId}/pending") {
+                val userId = call.parameters["userId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid user ID"))
+                try {
+                    val mentions = executeQuery(
+                        "SELECT * FROM post_mentions WHERE mentionedUserId = ? AND status = 'pending' ORDER BY createdAt DESC",
+                        { setInt(1, userId) }
+                    ) { rs ->
+                        PostMention(
+                            id = rs.getInt("id"),
+                            postId = rs.getInt("postId"),
+                            mentionedUserId = rs.getInt("mentionedUserId"),
+                            mentionerUserId = rs.getInt("mentionerUserId"),
+                            timeoutSeconds = rs.getLong("timeoutSeconds"),
+                            createdAt = rs.getLong("createdAt"),
+                            viewedAt = rs.getLong("viewedAt").takeIf { !rs.wasNull() },
+                            lastNotifiedAt = rs.getLong("lastNotifiedAt").takeIf { !rs.wasNull() },
+                            status = rs.getString("status")
+                        )
+                    }
+                    call.respond(mentions)
+                } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
+            }
+            
+            // 获取动态的所有提醒
+            get("/post/{postId}") {
+                val postId = call.parameters["postId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid post ID"))
+                try {
+                    val mentions = executeQuery(
+                        "SELECT * FROM post_mentions WHERE postId = ? ORDER BY createdAt DESC",
+                        { setInt(1, postId) }
+                    ) { rs ->
+                        PostMention(
+                            id = rs.getInt("id"),
+                            postId = rs.getInt("postId"),
+                            mentionedUserId = rs.getInt("mentionedUserId"),
+                            mentionerUserId = rs.getInt("mentionerUserId"),
+                            timeoutSeconds = rs.getLong("timeoutSeconds"),
+                            createdAt = rs.getLong("createdAt"),
+                            viewedAt = rs.getLong("viewedAt").takeIf { !rs.wasNull() },
+                            lastNotifiedAt = rs.getLong("lastNotifiedAt").takeIf { !rs.wasNull() },
+                            status = rs.getString("status")
+                        )
+                    }
+                    call.respond(mentions)
+                } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
+            }
+            
+            // 标记为已读 (接受打卡)
+            post("/{mentionId}/viewed") {
+                val mentionId = call.parameters["mentionId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid mention ID"))
+                try {
+                    val currentTime = System.currentTimeMillis()
+                    val updatedRows = executeUpdate(
+                        "UPDATE post_mentions SET status = 'viewed', viewedAt = ? WHERE id = ? AND status = 'pending'",
+                        { setLong(1, currentTime); setInt(2, mentionId) }
+                    )
+                    if (updatedRows > 0) {
+                        call.respond(HttpStatusCode.OK, GenericResponse(true, "提醒已标记为已读"))
+                    } else {
+                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "提醒不存在或已处理"))
+                    }
+                } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
+            }
+            
+            // 标记为忽略 (拒绝打卡)
+            post("/{mentionId}/ignored") {
+                val mentionId = call.parameters["mentionId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid mention ID"))
+                try {
+                    val currentTime = System.currentTimeMillis()
+                    val updatedRows = executeUpdate(
+                        "UPDATE post_mentions SET status = 'ignored', viewedAt = ? WHERE id = ? AND status = 'pending'",
+                        { setLong(1, currentTime); setInt(2, mentionId) }
+                    )
+                    if (updatedRows > 0) {
+                        call.respond(HttpStatusCode.OK, GenericResponse(true, "提醒已标记为忽略"))
+                    } else {
+                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "提醒不存在或已处理"))
+                    }
+                } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
+            }
+            
+            // 标记为超时
+            post("/{mentionId}/expired") {
+                val mentionId = call.parameters["mentionId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid mention ID"))
+                try {
+                    val updatedRows = executeUpdate(
+                        "UPDATE post_mentions SET status = 'expired' WHERE id = ? AND status = 'pending'",
+                        { setInt(1, mentionId) }
+                    )
+                    if (updatedRows > 0) {
+                        call.respond(HttpStatusCode.OK, GenericResponse(true, "提醒已标记为超时"))
+                    } else {
+                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "提醒不存在或已处理"))
+                    }
+                } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
+            }
+            
+            // 更新超时时间 (作者修改)
+            put("/{mentionId}/timeout") {
+                val mentionId = call.parameters["mentionId"]?.toIntOrNull() ?: return@put call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid mention ID"))
+                val request = call.receive<UpdateMentionTimeoutRequest>()
+                try {
+                    val currentTime = System.currentTimeMillis()
+                    // 更新超时时间和创建时间（重新开始计时）
+                    val updatedRows = executeUpdate(
+                        "UPDATE post_mentions SET timeoutSeconds = ?, createdAt = ?, status = 'pending' WHERE id = ?",
+                        { setLong(1, request.timeoutSeconds); setLong(2, currentTime); setInt(3, mentionId) }
+                    )
+                    if (updatedRows > 0) {
+                        // 返回更新后的提醒
+                        val mention = executeQuery(
+                            "SELECT * FROM post_mentions WHERE id = ?",
+                            { setInt(1, mentionId) }
+                        ) { rs ->
+                            PostMention(
+                                id = rs.getInt("id"),
+                                postId = rs.getInt("postId"),
+                                mentionedUserId = rs.getInt("mentionedUserId"),
+                                mentionerUserId = rs.getInt("mentionerUserId"),
+                                timeoutSeconds = rs.getLong("timeoutSeconds"),
+                                createdAt = rs.getLong("createdAt"),
+                                viewedAt = rs.getLong("viewedAt").takeIf { !rs.wasNull() },
+                                lastNotifiedAt = rs.getLong("lastNotifiedAt").takeIf { !rs.wasNull() },
+                                status = rs.getString("status")
+                            )
+                        }.firstOrNull()
+                        
+                        if (mention != null) {
+                            call.respond(HttpStatusCode.OK, mention)
+                        } else {
+                            call.respond(HttpStatusCode.OK, GenericResponse(true, "超时时间已更新"))
+                        }
+                    } else {
+                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "提醒不存在"))
+                    }
+                } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
+            }
+            
+            // 删除提醒 (作者删除)
+            delete("/{mentionId}") {
+                val mentionId = call.parameters["mentionId"]?.toIntOrNull() ?: return@delete call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid mention ID"))
+                try {
+                    val deletedRows = executeUpdate("DELETE FROM post_mentions WHERE id = ?", { setInt(1, mentionId) })
+                    if (deletedRows > 0) {
+                        call.respond(HttpStatusCode.OK, GenericResponse(true, "提醒已删除"))
+                    } else {
+                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "提醒不存在"))
+                    }
+                } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
+            }
+            
+            // 获取用户在指定空间的未读提醒数量
+            get("/user/{userId}/space/{spaceId}/count") {
+                val userId = call.parameters["userId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid user ID"))
+                val spaceId = call.parameters["spaceId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid space ID"))
+                try {
+                    val count = executeQuery(
+                        """SELECT COUNT(*) as cnt FROM post_mentions pm 
+                           JOIN space_posts sp ON pm.postId = sp.id 
+                           WHERE pm.mentionedUserId = ? AND sp.spaceId = ? AND pm.status = 'pending'""",
+                        { setInt(1, userId); setInt(2, spaceId) }
+                    ) { it.getInt("cnt") }.firstOrNull() ?: 0
+                    
+                    call.respond(mapOf("count" to count))
+                } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
+            }
+            
+            // 更新最后通知时间
+            post("/{mentionId}/notified") {
+                val mentionId = call.parameters["mentionId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid mention ID"))
+                try {
+                    val currentTime = System.currentTimeMillis()
+                    val updatedRows = executeUpdate(
+                        "UPDATE post_mentions SET lastNotifiedAt = ? WHERE id = ?",
+                        { setLong(1, currentTime); setInt(2, mentionId) }
+                    )
+                    if (updatedRows > 0) {
+                        call.respond(HttpStatusCode.OK, GenericResponse(true, "通知时间已更新"))
+                    } else {
+                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "提醒不存在"))
+                    }
+                } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
             }
         }
 
