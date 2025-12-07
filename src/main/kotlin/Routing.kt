@@ -113,6 +113,15 @@ data class Anniversary(
 )
 
 @Serializable
+data class CreateAnniversaryRequest(
+    val spaceId: Int,
+    val name: String,
+    val dateMillis: Long,
+    val style: String,
+    val creatorUserId: Int
+)
+
+@Serializable
 data class SpacePost(
     val id: Int = 0,
     val spaceId: Int,
@@ -1415,8 +1424,36 @@ fun Application.configureRouting() {
 
         // --- Anniversary Routes ---
         route("/anniversaries") {
-            get("/{spaceId}") {
-                val spaceId = call.parameters["spaceId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest)
+            // 创建纪念日
+            post {
+                val request = call.receive<CreateAnniversaryRequest>()
+                try {
+                    val createdAt = System.currentTimeMillis()
+                    val newId = executeInsert("INSERT INTO anniversaries (spaceId, name, dateMillis, style, creatorUserId, status, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?)", {
+                        setInt(1, request.spaceId); setString(2, request.name); setLong(3, request.dateMillis); setString(4, request.style); setInt(5, request.creatorUserId); setString(6, "pending"); setLong(7, createdAt)
+                    })
+                    if (newId != -1) {
+                        // 返回完整的 Anniversary 对象
+                        val newAnniversary = Anniversary(
+                            id = newId,
+                            spaceId = request.spaceId,
+                            name = request.name,
+                            dateMillis = request.dateMillis,
+                            style = request.style,
+                            creatorUserId = request.creatorUserId,
+                            status = "pending",
+                            createdAt = createdAt
+                        )
+                        call.respond(HttpStatusCode.Created, newAnniversary)
+                    } else {
+                        call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "Failed to create anniversary."))
+                    }
+                } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
+            }
+            
+            // 获取指定空间的纪念日列表 (修改路径以匹配前端)
+            get("/space/{spaceId}") {
+                val spaceId = call.parameters["spaceId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid space ID"))
                 try {
                     val anniversaries = executeQuery("SELECT * FROM anniversaries WHERE spaceId = ? ORDER BY dateMillis ASC", { setInt(1, spaceId) }) { rs ->
                         Anniversary(rs.getInt("id"), rs.getInt("spaceId"), rs.getString("name"), rs.getLong("dateMillis"), rs.getString("style"), rs.getInt("creatorUserId"), rs.getString("status"), rs.getLong("createdAt"))
@@ -1424,24 +1461,22 @@ fun Application.configureRouting() {
                     call.respond(anniversaries)
                 } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
             }
-            post {
-                val anniversary = call.receive<Anniversary>()
-                try {
-                    val newId = executeInsert("INSERT INTO anniversaries (spaceId, name, dateMillis, style, creatorUserId, status, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?)", {
-                        setInt(1, anniversary.spaceId); setString(2, anniversary.name); setLong(3, anniversary.dateMillis); setString(4, anniversary.style); setInt(5, anniversary.creatorUserId); setString(6, "pending"); setLong(7, System.currentTimeMillis())
-                    })
-                    if (newId != -1) call.respond(HttpStatusCode.Created, anniversary.copy(id = newId))
-                    else call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "Failed to create anniversary."))
+            
+            // 确认纪念日 (修改路径以匹配前端)
+            post("/{anniversaryId}/confirm") {
+                val anniversaryId = call.parameters["anniversaryId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid anniversary ID"))
+                try { 
+                    executeUpdate("UPDATE anniversaries SET status = 'active' WHERE id = ?", { setInt(1, anniversaryId) })
+                    call.respond(HttpStatusCode.OK, GenericResponse(true, "Anniversary confirmed."))
                 } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
             }
-            post("/confirm/{id}") {
-                val id = call.parameters["id"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest)
-                try { executeUpdate("UPDATE anniversaries SET status = 'active' WHERE id = ?", { setInt(1, id) }); call.respond(HttpStatusCode.OK, GenericResponse(true, "Anniversary confirmed."))
-                } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
-            }
-            delete("/{id}") {
-                val id = call.parameters["id"]?.toIntOrNull() ?: return@delete call.respond(HttpStatusCode.BadRequest)
-                try { executeUpdate("DELETE FROM anniversaries WHERE id = ?", { setInt(1, id) }); call.respond(HttpStatusCode.OK, GenericResponse(true, "Anniversary deleted."))
+            
+            // 删除纪念日
+            delete("/{anniversaryId}") {
+                val anniversaryId = call.parameters["anniversaryId"]?.toIntOrNull() ?: return@delete call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid anniversary ID"))
+                try { 
+                    executeUpdate("DELETE FROM anniversaries WHERE id = ?", { setInt(1, anniversaryId) })
+                    call.respond(HttpStatusCode.OK, GenericResponse(true, "Anniversary deleted."))
                 } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
             }
         }
