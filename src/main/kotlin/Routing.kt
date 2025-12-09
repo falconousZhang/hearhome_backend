@@ -61,10 +61,10 @@ data class Space(
     val createdAt: Long = System.currentTimeMillis(),
     val status: String = "active",
     val checkInIntervalSeconds: Long = 0,
-    // [ADDED] These fields are not columns in the 'spaces' table.
-    // They will be populated dynamically by our query.
-    @kotlinx.serialization.Transient val userRole: String? = null,
-    @kotlinx.serialization.Transient val userStatus: String? = null
+    // [MODIFIED] 移除 @Transient 注解，允许序列化这两个字段
+    val userRole: String? = null,
+    val userStatus: String? = null,
+    val userMemberId: Int? = null  // [ADDED] space_members 表的 id
 )
 
 @Serializable
@@ -560,9 +560,9 @@ fun Application.configureRouting() {
             get {
                 val userId = call.request.queryParameters["userId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Query parameter 'userId' is required."))
                 try {
-                    // [MODIFIED] The SQL query now also fetches the user's role and status for each space.
+                    // [MODIFIED] The SQL query now also fetches the user's role, status and member id for each space.
                     val sql = """
-                        SELECT s.*, sm.role as userRole, sm.status as userStatus 
+                        SELECT s.*, sm.id as userMemberId, sm.role as userRole, sm.status as userStatus 
                         FROM spaces s 
                         JOIN space_members sm ON s.id = sm.spaceId 
                         WHERE sm.userId = ? AND s.status = 'active'
@@ -580,6 +580,7 @@ fun Application.configureRouting() {
                             status = rs.getString("status"),
                             checkInIntervalSeconds = rs.getLong("checkInIntervalSeconds"),
                             // [ADDED] Populate the new dynamic fields
+                            userMemberId = rs.getInt("userMemberId"),
                             userRole = rs.getString("userRole"),
                             userStatus = rs.getString("userStatus")
                         )
@@ -748,44 +749,60 @@ fun Application.configureRouting() {
 
             // --- Space Member Management Routes ---
             post("/members/approve/{memberId}") {
-                val memberId = call.parameters["memberId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid member ID"))
+                val memberId = call.parameters["memberId"]?.toIntOrNull()
+                if (memberId == null) {
+                    call.respond(HttpStatusCode.BadRequest, "Invalid member ID")
+                    return@post
+                }
+
                 try {
-                    // 检查成员是否存在且状态为 pending
-                    val member = executeQuery("SELECT * FROM space_members WHERE id = ?", { setInt(1, memberId) }) { rs ->
-                        Triple(rs.getInt("spaceId"), rs.getInt("userId"), rs.getString("status"))
-                    }.firstOrNull()
-
-                    if (member == null) {
-                        return@post call.respond(HttpStatusCode.NotFound, GenericResponse(false, "成员不存在"))
+                    log.info("approveMember called with memberId=$memberId")
+                    
+                    val rowsAffected = executeUpdate(
+                        "UPDATE space_members SET status = 'active' WHERE id = ?",
+                        { setInt(1, memberId) }
+                    )
+                    
+                    log.info("UPDATE executed, rows affected: $rowsAffected")
+                    
+                    if (rowsAffected > 0) {
+                        call.respond(HttpStatusCode.OK, GenericResponse(true, "Member approved successfully"))
+                    } else {
+                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "Member not found"))
                     }
-
-                    if (member.third != "pending") {
-                        return@post call.respond(HttpStatusCode.Conflict, GenericResponse(false, "该成员状态不是待审核"))
-                    }
-
-                    // 更新成员状态为 active
-                    executeUpdate("UPDATE space_members SET status = 'active' WHERE id = ?", { setInt(1, memberId) })
-                    call.respond(HttpStatusCode.OK, GenericResponse(true, "成员已通过审核"))
                 } catch (e: Exception) {
-                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "审核失败"))
+                    log.error("approveMember exception: ${e.message}", e)
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "Failed to approve member: ${e.message}"))
                 }
             }
 
             post("/members/reject/{memberId}") {
-                val memberId = call.parameters["memberId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid member ID"))
+                val memberId = call.parameters["memberId"]?.toIntOrNull()
+                if (memberId == null) {
+                    call.respond(HttpStatusCode.BadRequest, "Invalid member ID")
+                    return@post
+                }
+
                 try {
-                    // 删除待审核的成员记录
-                    val deletedRows = executeUpdate("DELETE FROM space_members WHERE id = ? AND status = 'pending'", { setInt(1, memberId) })
-                    if (deletedRows > 0) {
-                        call.respond(HttpStatusCode.OK, GenericResponse(true, "已拒绝该成员的加入申请"))
+                    log.info("rejectMember called with memberId=$memberId")
+                    
+                    val rowsAffected = executeUpdate(
+                        "DELETE FROM space_members WHERE id = ?",
+                        { setInt(1, memberId) }
+                    )
+                    
+                    log.info("DELETE executed, rows affected: $rowsAffected")
+                    
+                    if (rowsAffected > 0) {
+                        call.respond(HttpStatusCode.OK, GenericResponse(true, "Member rejected successfully"))
                     } else {
-                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "成员不存在或状态不是待审核"))
+                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "Member not found"))
                     }
                 } catch (e: Exception) {
-                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "拒绝失败"))
+                    log.error("rejectMember exception: ${e.message}", e)
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "Failed to reject member: ${e.message}"))
                 }
             }
-
             delete("/members/{memberId}") {
                 val memberId = call.parameters["memberId"]?.toIntOrNull() ?: return@delete call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid member ID"))
                 try {
