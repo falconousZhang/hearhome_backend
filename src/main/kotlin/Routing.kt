@@ -747,6 +747,31 @@ fun Application.configureRouting() {
                 }
             }
 
+            // --- 获取空间成员列表 ---
+            get("/{spaceId}/members") {
+                val spaceId = call.parameters["spaceId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的空间ID"))
+
+                try {
+                    val members = executeQuery(
+                        "SELECT * FROM space_members WHERE spaceId = ?",
+                        { setInt(1, spaceId) }
+                    ) { rs ->
+                        SpaceMember(
+                            id = rs.getInt("id"),
+                            spaceId = rs.getInt("spaceId"),
+                            userId = rs.getInt("userId"),
+                            role = rs.getString("role"),
+                            nickname = rs.getString("nickname"),
+                            joinedAt = rs.getLong("joinedAt"),
+                            status = rs.getString("status")
+                        )
+                    }
+                    call.respond(HttpStatusCode.OK, members)
+                } catch (e: Exception) {
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "获取成员列表失败: ${e.message}"))
+                }
+            }
+
             // --- Space Member Management Routes ---
             post("/members/approve/{memberId}") {
                 val memberId = call.parameters["memberId"]?.toIntOrNull()
