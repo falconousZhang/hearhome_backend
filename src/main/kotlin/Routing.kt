@@ -1118,14 +1118,16 @@ fun Application.configureRouting() {
             get("/{spaceId}") {
                 val spaceId = call.parameters["spaceId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest)
                 try {
-                    val posts = executeQuery("SELECT * FROM space_posts WHERE spaceId = ? AND status = 'normal' ORDER BY timestamp DESC", { setInt(1, spaceId) }) { rs ->
-                        // 在这里添加 images 字段
+                    val posts = executeQuery(
+                        "SELECT * FROM space_posts WHERE spaceId = ? AND status IN ('normal','system') ORDER BY timestamp DESC",
+                        { setInt(1, spaceId) }
+                    ) { rs ->
                         SpacePost(
                             id = rs.getInt("id"),
                             spaceId = rs.getInt("spaceId"),
                             authorId = rs.getInt("authorId"),
                             content = rs.getString("content"),
-                            images = rs.getString("images"), // 读取 images 字段
+                            images = rs.getString("images"),
                             location = rs.getString("location"),
                             timestamp = rs.getLong("timestamp"),
                             likeCount = rs.getInt("likeCount"),
@@ -1139,18 +1141,35 @@ fun Application.configureRouting() {
             post {
                 val post = call.receive<SpacePost>()
                 try {
-                    // 在 SQL 语句中添加 images
-                    val newId = executeInsert("INSERT INTO space_posts (spaceId, authorId, content, images, location, timestamp) VALUES (?, ?, ?, ?, ?, ?)", {
-                        setInt(1, post.spaceId)
-                        setInt(2, post.authorId)
-                        setString(3, post.content)
-                        setString(4, post.images) // 设置 images 的值
-                        setString(5, post.location)
-                        setLong(6, System.currentTimeMillis())
-                    })
-                    if (newId != -1) call.respond(HttpStatusCode.Created, post.copy(id = newId))
-                    else call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "Failed to create post."))
-                } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
+                    val now = System.currentTimeMillis()
+                    val normalizedStatus = post.status.ifBlank { "normal" }
+                    val newId = executeInsert(
+                        "INSERT INTO space_posts (spaceId, authorId, content, images, location, status, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        {
+                            setInt(1, post.spaceId)
+                            setInt(2, post.authorId)
+                            setString(3, post.content)
+                            setString(4, post.images)
+                            setString(5, post.location)
+                            setString(6, normalizedStatus)
+                            setLong(7, now)
+                        }
+                    )
+                    if (newId != -1) {
+                        call.respond(
+                            HttpStatusCode.Created,
+                            post.copy(
+                                id = newId,
+                                status = normalizedStatus,
+                                timestamp = now
+                            )
+                        )
+                    } else {
+                        call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "Failed to create post."))
+                    }
+                } catch (e: Exception) {
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString()))
+                }
             }
             post("/like/{postId}") {
                 val postId = call.parameters["postId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest)
