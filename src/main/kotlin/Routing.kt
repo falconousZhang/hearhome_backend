@@ -280,6 +280,17 @@ fun Application.configureRouting() {
         e.printStackTrace()
     }
 
+    // 确保连接可用；若被数据库空闲断开则自动重连
+    fun ensureConnection(): Connection {
+        synchronized(this) {
+            if (connection == null || connection!!.isClosed) {
+                connection = DriverManager.getConnection(jdbcUrl)
+                log.info(">>>>>> Database connection re-established. <<<<<<")
+            }
+            return connection!!
+        }
+    }
+
     environment.monitor.subscribe(ApplicationStopping) {
         connection?.close()
         log.info(">>>>>> Database connection gracefully closed. <<<<<<")
@@ -288,8 +299,8 @@ fun Application.configureRouting() {
     // --- 数据库操作辅助函数 ---
     fun <T> executeQuery(sql: String, setup: java.sql.PreparedStatement.() -> Unit, mapper: (ResultSet) -> T): List<T> {
         val list = mutableListOf<T>()
-        if (connection == null || connection!!.isClosed) throw Exception("Database service is unavailable.")
-        connection!!.prepareStatement(sql).use { statement ->
+        val conn = ensureConnection()
+        conn.prepareStatement(sql).use { statement ->
             statement.setup()
             statement.executeQuery().use { rs -> while (rs.next()) { list.add(mapper(rs)) } }
         }
@@ -297,16 +308,16 @@ fun Application.configureRouting() {
     }
 
     fun executeUpdate(sql: String, setup: java.sql.PreparedStatement.() -> Unit): Int {
-        if (connection == null || connection!!.isClosed) throw Exception("Database service is unavailable.")
-        connection!!.prepareStatement(sql).use { statement ->
+        val conn = ensureConnection()
+        conn.prepareStatement(sql).use { statement ->
             statement.setup()
             return statement.executeUpdate()
         }
     }
 
     fun executeInsert(sql: String, setup: java.sql.PreparedStatement.() -> Unit): Int {
-        if (connection == null || connection!!.isClosed) throw Exception("Database service is unavailable.")
-        connection!!.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS).use { statement ->
+        val conn = ensureConnection()
+        conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS).use { statement ->
             statement.setup()
             statement.executeUpdate()
             statement.generatedKeys.use { if (it.next()) return it.getInt(1) }
