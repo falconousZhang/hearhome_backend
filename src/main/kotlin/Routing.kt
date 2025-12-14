@@ -726,10 +726,10 @@ fun Application.configureRouting() {
                 try {
                     val req = call.receive<ResetPasswordRequest>()
                     val email = req.email.trim()
-                    if (email.isBlank() || req.newPassword.isBlank()) {
-                        return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "邮箱和新密码不能为空"))
+                    if (email.isBlank()) {
+                        return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "邮箱不能为空"))
                     }
-                    if (!req.confirmPassword.isNullOrBlank() && req.confirmPassword != req.newPassword) {
+                    if (!req.newPassword.isNullOrBlank() && !req.confirmPassword.isNullOrBlank() && req.confirmPassword != req.newPassword) {
                         return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "两次输入的密码不一致"))
                     }
 
@@ -761,6 +761,11 @@ fun Application.configureRouting() {
                                 { setString(1, targetEmail) }
                             ) { 1 }.isNotEmpty()
                             if (exists) return@post call.respond(HttpStatusCode.Conflict, GenericResponse(false, "新邮箱已被占用"))
+                        }
+
+                        // 若仅需提前验证答案（新密码未提供），直接返回成功提示，避免用户到下一步才发现错误
+                        if (req.newPassword.isNullOrBlank()) {
+                            return@post call.respond(HttpStatusCode.OK, GenericResponse(true, "密保答案正确，可继续设置新密码"))
                         }
 
                         val updated = executeUpdate(
