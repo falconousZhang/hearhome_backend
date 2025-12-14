@@ -311,17 +311,19 @@ private interface Mailer {
     fun sendCode(to: String, code: String, operation: VerificationOperation)
 }
 
-private class GmailMailer(
+private class SmtpMailer(
     private val username: String,
     private val appPassword: String,
+    private val host: String,
+    private val port: String,
     private val logger: org.slf4j.Logger
 ) : Mailer {
     override fun sendCode(to: String, code: String, operation: VerificationOperation) {
         val props = Properties().apply {
             put("mail.smtp.auth", "true")
             put("mail.smtp.starttls.enable", "true")
-            put("mail.smtp.host", "smtp.gmail.com")
-            put("mail.smtp.port", "587")
+            put("mail.smtp.host", host)
+            put("mail.smtp.port", port)
         }
 
         val session = Session.getInstance(props, object : jakarta.mail.Authenticator() {
@@ -432,15 +434,18 @@ private class RiskEngine {
 fun Application.configureRouting() {
 
     val logger = this.log
-    val gmailUser = System.getenv("GMAIL_USER") ?: "chesszyh987@gmail.com"
-    val gmailAppPassword = System.getenv("GMAIL_APP_PASSWORD") ?: ""
+    val smtpUser = System.getenv("EMAIL_SMTP_USER") ?: "1326319051@qq.com"
+    val smtpAppPassword = System.getenv("EMAIL_SMTP_PASSWORD") ?: ""
+    val smtpHost = System.getenv("EMAIL_SMTP_HOST") ?: "smtp.qq.com"
+    val smtpPort = System.getenv("EMAIL_SMTP_PORT") ?: "587"
+    val isDev = (System.getenv("ENV") ?: "").equals("DEV", ignoreCase = true)
 
-    val mailer: Mailer = if (gmailAppPassword.isNotBlank()) {
-        GmailMailer(gmailUser, gmailAppPassword, logger)
+    val mailer: Mailer = if (smtpAppPassword.isNotBlank()) {
+        SmtpMailer(smtpUser, smtpAppPassword, smtpHost, smtpPort, logger)
     } else {
         object : Mailer {
             override fun sendCode(to: String, code: String, operation: VerificationOperation) {
-                logger.warn("GMAIL_APP_PASSWORD not configured, skip sending code for ${operation.name} to $to")
+                logger.warn("SMTP credentials not configured, skip sending code for ${operation.name} to $to")
             }
         }
     }
@@ -744,7 +749,8 @@ fun Application.configureRouting() {
                     if (!ansOk) return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "安全问题回答错误"))
 
                     val op = VerificationOperation.CHANGE_PASSWORD
-                    val needEmailCheck = riskEngine.needEmailVerification(email, call.request.local.remoteHost, op)
+                    val forceRisk = isDev && call.request.headers["X-Force-Risk"]?.lowercase() == "true"
+                    val needEmailCheck = forceRisk || riskEngine.needEmailVerification(email, call.request.local.remoteHost, op)
                     if (needEmailCheck) {
                         val hint = if (req.emailCode.isNullOrBlank()) {
                             verificationManager.requestCode(email, op)
@@ -800,7 +806,8 @@ fun Application.configureRouting() {
                     if (dbPwd != req.password) return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "当前密码不正确"))
 
                     val op = VerificationOperation.CHANGE_SECURITY_QUESTION
-                    val needEmailCheck = riskEngine.needEmailVerification(email, call.request.local.remoteHost, op)
+                    val forceRisk = isDev && call.request.headers["X-Force-Risk"]?.lowercase() == "true"
+                    val needEmailCheck = forceRisk || riskEngine.needEmailVerification(email, call.request.local.remoteHost, op)
                     if (needEmailCheck) {
                         val hint = if (req.emailCode.isNullOrBlank()) {
                             verificationManager.requestCode(email, op)
