@@ -232,7 +232,7 @@ data class GenericResponse(val success: Boolean, val message: String)
 
 // --- 为特定请求创建的DTO ---
 @Serializable
-data class LoginRequest(val email: String, val password: String)
+data class LoginRequest(val email: String, val password: String, val emailCode: String? = null)
 
 @Serializable
 data class ResetQuestionRequest(val email: String)
@@ -284,7 +284,18 @@ private const val STATUS_CODE_EXPIRED = "CODE_EXPIRED"
 private const val STATUS_CODE_REQUIRED = "CODE_REQUIRED"
 private const val STATUS_TOO_MANY_REQUESTS = "TOO_MANY_REQUESTS"
 
-enum class VerificationOperation { CHANGE_PASSWORD, CHANGE_SECURITY_QUESTION, RESET_PASSWORD }
+enum class VerificationOperation { LOGIN, CHANGE_PASSWORD, CHANGE_SECURITY_QUESTION, RESET_PASSWORD }
+
+private fun parseVerificationOperation(raw: String?): VerificationOperation? {
+    val key = raw?.trim()?.uppercase() ?: return null
+    return when (key) {
+        "LOGIN" -> VerificationOperation.LOGIN
+        "CHANGE_PASSWORD", "UPDATE_PASSWORD" -> VerificationOperation.CHANGE_PASSWORD
+        "CHANGE_SECURITY_QUESTION", "UPDATE_SECURITY_QUESTION" -> VerificationOperation.CHANGE_SECURITY_QUESTION
+        "RESET_PASSWORD" -> VerificationOperation.RESET_PASSWORD
+        else -> null
+    }
+}
 
 @Serializable
 data class EmailCodeRequest(val email: String, val operation: String)
@@ -577,7 +588,7 @@ fun Application.configureRouting() {
         route("/security/email-code") {
             post("/request") {
                 val req = call.receive<EmailCodeRequest>()
-                val op = runCatching { VerificationOperation.valueOf(req.operation.trim().uppercase()) }.getOrNull()
+                val op = parseVerificationOperation(req.operation)
                     ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "未知的操作类型"))
 
                 val hint = verificationManager.requestCode(req.email.trim(), op)
@@ -588,14 +599,14 @@ fun Application.configureRouting() {
             post("/verify") {
                 val body = call.receive<Map<String, String>>()
                 val email = body["email"]?.trim().orEmpty()
-                val operation = body["purpose"]?.trim()?.uppercase().orEmpty()
+                val operation = body["purpose"]?.trim()
                 val code = body["code"]?.trim().orEmpty()
 
-                if (email.isBlank() || operation.isBlank() || code.isBlank()) {
+                if (email.isBlank() || operation.isNullOrBlank() || code.isBlank()) {
                     return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "邮箱、操作或验证码不能为空"))
                 }
 
-                val op = runCatching { VerificationOperation.valueOf(operation) }.getOrNull()
+                val op = parseVerificationOperation(operation)
                     ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "未知的操作类型"))
 
                 val hint = verificationManager.verify(email, op, code)
@@ -607,7 +618,7 @@ fun Application.configureRouting() {
         route("/users") {
             post("/email-code/request") {
                 val req = call.receive<EmailCodeRequest>()
-                val op = runCatching { VerificationOperation.valueOf(req.operation.trim().uppercase()) }.getOrNull()
+                val op = parseVerificationOperation(req.operation)
                     ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "未知的操作类型"))
 
                 val hint = verificationManager.requestCode(req.email.trim(), op)
