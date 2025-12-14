@@ -572,6 +572,37 @@ fun Application.configureRouting() {
         static("/uploads") {
             files("uploads")
         }
+
+        // 兼容前端调用的安全邮箱验证码接口（security/email-code/...）
+        route("/security/email-code") {
+            post("/request") {
+                val req = call.receive<EmailCodeRequest>()
+                val op = runCatching { VerificationOperation.valueOf(req.operation.trim().uppercase()) }.getOrNull()
+                    ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "未知的操作类型"))
+
+                val hint = verificationManager.requestCode(req.email.trim(), op)
+                val status = if (hint.success) HttpStatusCode.OK else statusForHint(hint)
+                call.respond(status, hint)
+            }
+
+            post("/verify") {
+                val body = call.receive<Map<String, String>>()
+                val email = body["email"]?.trim().orEmpty()
+                val operation = body["purpose"]?.trim()?.uppercase().orEmpty()
+                val code = body["code"]?.trim().orEmpty()
+
+                if (email.isBlank() || operation.isBlank() || code.isBlank()) {
+                    return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "邮箱、操作或验证码不能为空"))
+                }
+
+                val op = runCatching { VerificationOperation.valueOf(operation) }.getOrNull()
+                    ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "未知的操作类型"))
+
+                val hint = verificationManager.verify(email, op, code)
+                val status = statusForHint(hint)
+                call.respond(status, hint)
+            }
+        }
         // --- User & Auth Routes ---
         route("/users") {
             post("/email-code/request") {
