@@ -11,13 +11,21 @@ import io.ktor.server.http.content.static
 import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
+import jakarta.mail.Message.RecipientType
+import jakarta.mail.Session
+import jakarta.mail.Transport
+import jakarta.mail.internet.InternetAddress
+import jakarta.mail.internet.MimeMessage
 import kotlinx.serialization.Serializable
+import java.io.File
 import java.sql.Connection
 import java.sql.DriverManager
 import java.sql.ResultSet
 import java.sql.Statement
+import java.time.Duration
+import java.util.Properties
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.random.Random
-import java.io.File
 import io.ktor.http.content.*
 
 // =============== 工具：本地 SHA-256（避免额外依赖） ===============
@@ -224,16 +232,24 @@ data class GenericResponse(val success: Boolean, val message: String)
 
 // --- 为特定请求创建的DTO ---
 @Serializable
-data class LoginRequest(val email: String, val password: String)
+data class LoginRequest(val email: String, val password: String, val emailCode: String? = null)
 
 @Serializable
 data class ResetQuestionRequest(val email: String)
 
 @Serializable
-data class ResetPasswordRequest(val email: String, val answer: String, val newPassword: String)
+data class ResetPasswordRequest(
+    val email: String,
+    val answer: String? = null,
+    val newPassword: String,
+    val confirmPassword: String? = null,
+    val newEmail: String? = null,
+    val emailCode: String? = null,
+    val method: String? = null
+)
 
 @Serializable
-data class SecurityQuestionResponse(val question: String)
+data class SecurityQuestionResponse(val question: String, val status: String = STATUS_USE_SECURITY_QUESTION)
 
 @Serializable
 data class LikeRequest(val userId: Int)
@@ -243,8 +259,9 @@ data class LikeRequest(val userId: Int)
 data class UpdatePasswordRequest(
     val email: String,
     val oldPassword: String,
-    val securityAnswer: String,
-    val newPassword: String
+    val securityAnswer: String? = null,
+    val newPassword: String,
+    val emailCode: String? = null
 )
 
 @Serializable
@@ -252,14 +269,212 @@ data class UpdateSecurityQuestionRequest(
     val email: String,
     val password: String,
     val question: String,
-    val answer: String
+    val answer: String,
+    val emailCode: String? = null
 )
+
+// ---------------------------------------------------------------------------------
+// --- 1.1 安全状态码与邮箱验证码风控引擎 ---------------------------------------------
+// ---------------------------------------------------------------------------------
+
+private const val STATUS_NEED_EMAIL_VERIFICATION = "NEED_EMAIL_VERIFICATION"
+private const val STATUS_USE_SECURITY_QUESTION = "USE_SECURITY_QUESTION"
+private const val STATUS_INVALID_CODE = "INVALID_CODE"
+private const val STATUS_CODE_EXPIRED = "CODE_EXPIRED"
+private const val STATUS_CODE_REQUIRED = "CODE_REQUIRED"
+private const val STATUS_TOO_MANY_REQUESTS = "TOO_MANY_REQUESTS"
+
+enum class VerificationOperation { LOGIN, CHANGE_PASSWORD, CHANGE_SECURITY_QUESTION, RESET_PASSWORD }
+
+private fun parseVerificationOperation(raw: String?): VerificationOperation? {
+    val key = raw?.trim()?.uppercase() ?: return null
+    return when (key) {
+        "LOGIN" -> VerificationOperation.LOGIN
+        "CHANGE_PASSWORD", "UPDATE_PASSWORD" -> VerificationOperation.CHANGE_PASSWORD
+        "CHANGE_SECURITY_QUESTION", "UPDATE_SECURITY_QUESTION" -> VerificationOperation.CHANGE_SECURITY_QUESTION
+        "RESET_PASSWORD" -> VerificationOperation.RESET_PASSWORD
+        else -> null
+    }
+}
+
+@Serializable
+data class EmailCodeRequest(val email: String, val operation: String)
+
+@Serializable
+data class VerificationHint(
+    val success: Boolean,
+    val status: String,
+    val message: String,
+    val operation: String,
+    val expiresInSeconds: Long? = null,
+    val cooldownSeconds: Long? = null,
+    val attemptsLeft: Int? = null
+)
+
+private data class EmailCodeEntry(
+    val code: String,
+    val operation: VerificationOperation,
+    var expiresAt: Long,
+    var attemptsLeft: Int,
+    var used: Boolean = false,
+    var lastSentAt: Long
+)
+
+private interface Mailer {
+    fun sendCode(to: String, code: String, operation: VerificationOperation)
+}
+
+private class SmtpMailer(
+    private val username: String,
+    private val appPassword: String,
+    private val host: String,
+    private val port: String,
+    private val logger: org.slf4j.Logger
+) : Mailer {
+    override fun sendCode(to: String, code: String, operation: VerificationOperation) {
+        val props = Properties().apply {
+            put("mail.smtp.auth", "true")
+            put("mail.smtp.starttls.enable", "true")
+            put("mail.smtp.host", host)
+            put("mail.smtp.port", port)
+        }
+
+        val session = Session.getInstance(props, object : jakarta.mail.Authenticator() {
+            override fun getPasswordAuthentication(): jakarta.mail.PasswordAuthentication {
+                return jakarta.mail.PasswordAuthentication(username, appPassword)
+            }
+        })
+
+        val message = MimeMessage(session).apply {
+            setFrom(InternetAddress(username))
+            setRecipients(RecipientType.TO, InternetAddress.parse(to))
+            subject = "LoveHome 安全验证码"
+            setText(
+                "操作: ${operation.name}\n验证码: $code\n10分钟内有效，请勿泄露。"
+            )
+        }
+
+        Transport.send(message)
+        logger.info("Verification code sent to $to for ${operation.name}")
+    }
+}
+
+private class EmailVerificationManager(
+    private val mailer: Mailer,
+    private val logger: org.slf4j.Logger
+) {
+    private val codes = ConcurrentHashMap<String, EmailCodeEntry>()
+    private val codeTtl = Duration.ofMinutes(10).toMillis()
+    private val resendCooldown = Duration.ofSeconds(60).toMillis()
+    private val maxAttempts = 5
+
+    private fun key(email: String, op: VerificationOperation) = "${email.lowercase()}:${op.name}"
+
+    fun requestCode(email: String, op: VerificationOperation): VerificationHint {
+        val now = System.currentTimeMillis()
+        val k = key(email, op)
+        val entry = codes[k]
+        if (entry != null && !entry.used && entry.expiresAt > now && now - entry.lastSentAt < resendCooldown) {
+            val retryAfter = (resendCooldown - (now - entry.lastSentAt)) / 1000
+            return VerificationHint(false, STATUS_TOO_MANY_REQUESTS, "请稍后再请求验证码", op.name, cooldownSeconds = retryAfter)
+        }
+
+        val code = Random.nextInt(100000, 999999).toString()
+        val newEntry = EmailCodeEntry(code, op, now + codeTtl, maxAttempts, false, now)
+        codes[k] = newEntry
+
+        try {
+            mailer.sendCode(email, code, op)
+        } catch (ex: Exception) {
+            logger.error("Failed to send email code: ${ex.message}", ex)
+            return VerificationHint(false, STATUS_TOO_MANY_REQUESTS, "发送验证码失败，请稍后再试", op.name)
+        }
+
+        return VerificationHint(true, STATUS_NEED_EMAIL_VERIFICATION, "已发送验证码", op.name, expiresInSeconds = codeTtl / 1000, cooldownSeconds = resendCooldown / 1000)
+    }
+
+    fun verify(email: String, op: VerificationOperation, provided: String?): VerificationHint {
+        val now = System.currentTimeMillis()
+        val k = key(email, op)
+        val entry = codes[k] ?: return VerificationHint(false, STATUS_CODE_REQUIRED, "需要先获取验证码", op.name)
+
+        if (entry.used) return VerificationHint(false, STATUS_INVALID_CODE, "验证码已被使用", op.name, attemptsLeft = entry.attemptsLeft)
+        if (entry.expiresAt < now) {
+            codes.remove(k)
+            return VerificationHint(false, STATUS_CODE_EXPIRED, "验证码已过期", op.name)
+        }
+        if (entry.attemptsLeft <= 0) return VerificationHint(false, STATUS_INVALID_CODE, "尝试次数过多，请重新获取", op.name, attemptsLeft = 0)
+        if (provided.isNullOrBlank()) return VerificationHint(false, STATUS_CODE_REQUIRED, "请输入验证码", op.name, attemptsLeft = entry.attemptsLeft)
+
+        return if (provided.trim() == entry.code) {
+            entry.used = true
+            codes.remove(k)
+            VerificationHint(true, "OK", "验证通过", op.name)
+        } else {
+            entry.attemptsLeft -= 1
+            VerificationHint(false, STATUS_INVALID_CODE, "验证码错误", op.name, attemptsLeft = entry.attemptsLeft)
+        }
+    }
+}
+
+private data class RiskProfile(
+    var lastLoginAt: Long = System.currentTimeMillis(),
+    var lastLoginIp: String? = null
+)
+
+private class RiskEngine {
+    private val profiles = ConcurrentHashMap<String, RiskProfile>()
+    private val inactivityThreshold = Duration.ofDays(7).toMillis()
+
+    fun recordLogin(email: String, ip: String?) {
+        val profile = profiles.getOrPut(email.lowercase()) { RiskProfile() }
+        profile.lastLoginAt = System.currentTimeMillis()
+        profile.lastLoginIp = ip
+    }
+
+    fun needEmailVerification(email: String, ip: String?, op: VerificationOperation): Boolean {
+        val profile = profiles[email.lowercase()]
+        // 登录场景：首次无画像时不强制验证码，避免阻塞初次登录；其他操作保持谨慎
+        if (profile == null) return op != VerificationOperation.LOGIN
+        val longInactive = System.currentTimeMillis() - profile.lastLoginAt > inactivityThreshold
+        val ipChanged = !profile.lastLoginIp.isNullOrBlank() && ip != null && profile.lastLoginIp != ip
+        return longInactive || ipChanged
+    }
+}
 
 // ---------------------------------------------------------------------------------
 // --- 2. 主路由配置
 // ---------------------------------------------------------------------------------
 
 fun Application.configureRouting() {
+
+    val logger = this.log
+    val smtpUser = System.getenv("EMAIL_SMTP_USER") ?: "1326319051@qq.com"
+    val smtpAppPassword = System.getenv("EMAIL_SMTP_PASSWORD") ?: ""
+    val smtpHost = System.getenv("EMAIL_SMTP_HOST") ?: "smtp.qq.com"
+    val smtpPort = System.getenv("EMAIL_SMTP_PORT") ?: "587"
+    val isDev = (System.getenv("ENV") ?: "").equals("DEV", ignoreCase = true)
+
+    val mailer: Mailer = if (smtpAppPassword.isNotBlank()) {
+        SmtpMailer(smtpUser, smtpAppPassword, smtpHost, smtpPort, logger)
+    } else {
+        object : Mailer {
+            override fun sendCode(to: String, code: String, operation: VerificationOperation) {
+                logger.warn("SMTP credentials not configured, skip sending code for ${operation.name} to $to")
+            }
+        }
+    }
+
+    val verificationManager = EmailVerificationManager(mailer, logger)
+    val riskEngine = RiskEngine()
+
+    fun statusForHint(hint: VerificationHint): HttpStatusCode = when (hint.status) {
+        "OK" -> HttpStatusCode.OK
+        STATUS_INVALID_CODE -> HttpStatusCode.BadRequest
+        STATUS_TOO_MANY_REQUESTS -> HttpStatusCode.TooManyRequests
+        STATUS_NEED_EMAIL_VERIFICATION, STATUS_CODE_REQUIRED, STATUS_CODE_EXPIRED -> HttpStatusCode.Forbidden
+        else -> HttpStatusCode.BadRequest
+    }
 
     // --- 数据库连接 ---
     val dbHost = "127.0.0.1"
@@ -280,6 +495,17 @@ fun Application.configureRouting() {
         e.printStackTrace()
     }
 
+    // 确保连接可用；若被数据库空闲断开则自动重连
+    fun ensureConnection(): Connection {
+        synchronized(this) {
+            if (connection == null || connection!!.isClosed) {
+                connection = DriverManager.getConnection(jdbcUrl)
+                log.info(">>>>>> Database connection re-established. <<<<<<")
+            }
+            return connection!!
+        }
+    }
+
     environment.monitor.subscribe(ApplicationStopping) {
         connection?.close()
         log.info(">>>>>> Database connection gracefully closed. <<<<<<")
@@ -288,8 +514,8 @@ fun Application.configureRouting() {
     // --- 数据库操作辅助函数 ---
     fun <T> executeQuery(sql: String, setup: java.sql.PreparedStatement.() -> Unit, mapper: (ResultSet) -> T): List<T> {
         val list = mutableListOf<T>()
-        if (connection == null || connection!!.isClosed) throw Exception("Database service is unavailable.")
-        connection!!.prepareStatement(sql).use { statement ->
+        val conn = ensureConnection()
+        conn.prepareStatement(sql).use { statement ->
             statement.setup()
             statement.executeQuery().use { rs -> while (rs.next()) { list.add(mapper(rs)) } }
         }
@@ -297,16 +523,16 @@ fun Application.configureRouting() {
     }
 
     fun executeUpdate(sql: String, setup: java.sql.PreparedStatement.() -> Unit): Int {
-        if (connection == null || connection!!.isClosed) throw Exception("Database service is unavailable.")
-        connection!!.prepareStatement(sql).use { statement ->
+        val conn = ensureConnection()
+        conn.prepareStatement(sql).use { statement ->
             statement.setup()
             return statement.executeUpdate()
         }
     }
 
     fun executeInsert(sql: String, setup: java.sql.PreparedStatement.() -> Unit): Int {
-        if (connection == null || connection!!.isClosed) throw Exception("Database service is unavailable.")
-        connection!!.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS).use { statement ->
+        val conn = ensureConnection()
+        conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS).use { statement ->
             statement.setup()
             statement.executeUpdate()
             statement.generatedKeys.use { if (it.next()) return it.getInt(1) }
@@ -359,8 +585,49 @@ fun Application.configureRouting() {
         static("/uploads") {
             files("uploads")
         }
+
+        // 兼容前端调用的安全邮箱验证码接口（security/email-code/...）
+        route("/security/email-code") {
+            post("/request") {
+                val req = call.receive<EmailCodeRequest>()
+                val op = parseVerificationOperation(req.operation)
+                    ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "未知的操作类型"))
+
+                val hint = verificationManager.requestCode(req.email.trim(), op)
+                val status = if (hint.success) HttpStatusCode.OK else statusForHint(hint)
+                call.respond(status, hint)
+            }
+
+            post("/verify") {
+                val body = call.receive<Map<String, String>>()
+                val email = body["email"]?.trim().orEmpty()
+                val operation = body["purpose"]?.trim()
+                val code = body["code"]?.trim().orEmpty()
+
+                if (email.isBlank() || operation.isNullOrBlank() || code.isBlank()) {
+                    return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "邮箱、操作或验证码不能为空"))
+                }
+
+                val op = parseVerificationOperation(operation)
+                    ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "未知的操作类型"))
+
+                val hint = verificationManager.verify(email, op, code)
+                val status = statusForHint(hint)
+                call.respond(status, hint)
+            }
+        }
         // --- User & Auth Routes ---
         route("/users") {
+            post("/email-code/request") {
+                val req = call.receive<EmailCodeRequest>()
+                val op = parseVerificationOperation(req.operation)
+                    ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "未知的操作类型"))
+
+                val hint = verificationManager.requestCode(req.email.trim(), op)
+                val status = if (hint.success) HttpStatusCode.OK else HttpStatusCode.TooManyRequests
+                call.respond(status, hint)
+            }
+
             post("/register") {
                 val user = call.receive<User>()
                 try {
@@ -415,7 +682,22 @@ fun Application.configureRouting() {
                     val user = executeQuery("SELECT * FROM users WHERE email = ? AND password = ?", { setString(1, req.email); setString(2, req.password) }) { rs ->
                         User(rs.getInt("uid"), rs.getString("email"), "", rs.getString("secQuestion"), "", rs.getString("nickname"), rs.getString("gender"), rs.getString("avatarColor"), rs.getString("relationshipStatus"), rs.getInt("partnerId").takeIf { !rs.wasNull() })
                     }.firstOrNull()
-                    if (user != null) call.respond(user) else call.respond(HttpStatusCode.Unauthorized, GenericResponse(false, "Invalid email or password."))
+                    if (user == null) return@post call.respond(HttpStatusCode.Unauthorized, GenericResponse(false, "Invalid email or password."))
+
+                    val needEmailCheck = riskEngine.needEmailVerification(user.email, call.request.local.remoteHost, VerificationOperation.LOGIN)
+                    if (needEmailCheck) {
+                        val hint = if (req.emailCode.isNullOrBlank()) {
+                            verificationManager.requestCode(user.email, VerificationOperation.LOGIN)
+                        } else {
+                            verificationManager.verify(user.email, VerificationOperation.LOGIN, req.emailCode)
+                        }
+                        if (!hint.success || hint.status != "OK") {
+                            return@post call.respond(statusForHint(hint), hint)
+                        }
+                    }
+
+                    riskEngine.recordLogin(user.email, call.request.local.remoteHost)
+                    call.respond(user)
                 } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
             }
 
@@ -443,25 +725,100 @@ fun Application.configureRouting() {
             post("/reset-password") {
                 try {
                     val req = call.receive<ResetPasswordRequest>()
-                    val hashInDb = executeQuery(
-                        "SELECT secAnswerHash FROM users WHERE email = ?",
-                        { setString(1, req.email.trim()) }
-                    ) { rs -> rs.getString("secAnswerHash") }
-                        .firstOrNull()
-                        ?: return@post call.respond(HttpStatusCode.NotFound, GenericResponse(false, "该邮箱未注册"))
+                    val email = req.email.trim()
+                    if (email.isBlank()) {
+                        return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "邮箱不能为空"))
+                    }
+                    if (!req.newPassword.isNullOrBlank() && !req.confirmPassword.isNullOrBlank() && req.confirmPassword != req.newPassword) {
+                        return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "两次输入的密码不一致"))
+                    }
 
-                    val ok = sha256(req.answer.trim()) == hashInDb || req.answer.trim() == hashInDb
-                    if (!ok) return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "密保答案不正确"))
+                    val method = (req.method ?: "EMAIL").uppercase()
+                    if (method == "SECURITY_QUESTION") {
+                        val row = executeQuery(
+                            "SELECT secAnswerHash, secQuestion FROM users WHERE email = ?",
+                            { setString(1, email) }
+                        ) { rs -> rs.getString("secAnswerHash") to (rs.getString("secQuestion") ?: "") }
+                            .firstOrNull()
+                            ?: return@post call.respond(HttpStatusCode.NotFound, GenericResponse(false, "该邮箱未注册"))
 
-                    val updated = executeUpdate(
-                        "UPDATE users SET password = ? WHERE email = ?",
-                        { setString(1, req.newPassword); setString(2, req.email.trim()) }
-                    )
-                    if (updated > 0) call.respond(HttpStatusCode.OK, GenericResponse(true, "密码已重置"))
-                    else call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "密码重置失败"))
+                        val (hashInDb, question) = row
+                        if (hashInDb.isNullOrBlank() || question.isBlank()) {
+                            return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "账户未设置密保问题"))
+                        }
+
+                        if (req.answer.isNullOrBlank()) {
+                            return@post call.respond(HttpStatusCode.OK, SecurityQuestionResponse(question))
+                        }
+
+                        val ok = sha256(req.answer.trim()) == hashInDb || req.answer.trim() == hashInDb
+                        if (!ok) return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "密保答案不正确"))
+
+                        val targetEmail = req.newEmail?.trim().takeUnless { it.isNullOrBlank() } ?: email
+                        if (targetEmail != email) {
+                            val exists = executeQuery(
+                                "SELECT 1 FROM users WHERE email = ? LIMIT 1",
+                                { setString(1, targetEmail) }
+                            ) { 1 }.isNotEmpty()
+                            if (exists) return@post call.respond(HttpStatusCode.Conflict, GenericResponse(false, "新邮箱已被占用"))
+                        }
+
+                        // 若仅需提前验证答案（新密码未提供），直接返回成功提示，避免用户到下一步才发现错误
+                        if (req.newPassword.isNullOrBlank()) {
+                            return@post call.respond(HttpStatusCode.OK, GenericResponse(true, "密保答案正确，可继续设置新密码"))
+                        }
+
+                        val updated = executeUpdate(
+                            "UPDATE users SET password = ?, email = ? WHERE email = ?",
+                            {
+                                setString(1, req.newPassword)
+                                setString(2, targetEmail)
+                                setString(3, email)
+                            }
+                        )
+                        if (updated > 0) call.respond(HttpStatusCode.OK, GenericResponse(true, "密码已重置，请使用新邮箱/新密码登录"))
+                        else call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "密码重置失败"))
+                    } else {
+                        val hint = if (req.emailCode.isNullOrBlank()) {
+                            verificationManager.requestCode(email, VerificationOperation.RESET_PASSWORD)
+                        } else {
+                            verificationManager.verify(email, VerificationOperation.RESET_PASSWORD, req.emailCode)
+                        }
+
+                        if (!hint.success || hint.status != "OK") {
+                            return@post call.respond(statusForHint(hint), hint)
+                        }
+
+                        val updated = executeUpdate(
+                            "UPDATE users SET password = ? WHERE email = ?",
+                            { setString(1, req.newPassword); setString(2, email) }
+                        )
+                        if (updated > 0) call.respond(HttpStatusCode.OK, GenericResponse(true, "密码已重置"))
+                        else call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "密码重置失败"))
+                    }
                 } catch (e: Exception) {
                     call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "服务器错误"))
                 }
+            }
+
+            // 兼容前端找回密码获取验证码的旧路径
+            post("/reset-password/code") {
+                val body = call.receive<Map<String, String>>()
+                val email = body["email"]?.trim().orEmpty()
+                if (email.isBlank()) return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "邮箱不能为空"))
+                val hint = verificationManager.requestCode(email, VerificationOperation.RESET_PASSWORD)
+                val status = if (hint.success) HttpStatusCode.OK else statusForHint(hint)
+                call.respond(status, hint)
+            }
+
+            // 额外兼容路径，避免 404（部分前端可能调用 send-code）
+            post("/reset-password/send-code") {
+                val body = call.receive<Map<String, String>>()
+                val email = body["email"]?.trim().orEmpty()
+                if (email.isBlank()) return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "邮箱不能为空"))
+                val hint = verificationManager.requestCode(email, VerificationOperation.RESET_PASSWORD)
+                val status = if (hint.success) HttpStatusCode.OK else statusForHint(hint)
+                call.respond(status, hint)
             }
 
             // ===== 个人中心：修改密码 =====
@@ -473,16 +830,17 @@ fun Application.configureRouting() {
                         UpdatePasswordRequest(
                             email = p["email"] ?: "",
                             oldPassword = p["oldPassword"] ?: "",
-                            securityAnswer = p["securityAnswer"] ?: "",
-                            newPassword = p["newPassword"] ?: ""
+                            securityAnswer = p["securityAnswer"],
+                            newPassword = p["newPassword"] ?: "",
+                            emailCode = p["emailCode"]
                         )
                     }
                 }
 
                 try {
                     val email = req.email.trim()
-                    if (email.isBlank() || req.oldPassword.isBlank() || req.securityAnswer.isBlank() || req.newPassword.isBlank()) {
-                        return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "所有字段均不能为空"))
+                    if (email.isBlank() || req.oldPassword.isBlank() || req.newPassword.isBlank()) {
+                        return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "邮箱、旧密码、新密码不能为空"))
                     }
 
                     val row = executeQuery(
@@ -495,8 +853,27 @@ fun Application.configureRouting() {
                     val (dbPwd, dbAnsHash) = row
                     if (dbPwd != req.oldPassword) return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "旧密码不正确"))
 
-                    val ansOk = (sha256(req.securityAnswer.trim()) == dbAnsHash) || (req.securityAnswer.trim() == dbAnsHash)
-                    if (!ansOk) return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "安全问题回答错误"))
+                    // 安全问题不再作为必填；如提供则校验
+                    val answerProvided = !req.securityAnswer.isNullOrBlank()
+                    if (answerProvided && dbAnsHash.isNotBlank()) {
+                        val ansOk = (sha256(req.securityAnswer.trim()) == dbAnsHash) || (req.securityAnswer.trim() == dbAnsHash)
+                        if (!ansOk) return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "安全问题回答错误"))
+                    }
+
+                    val op = VerificationOperation.CHANGE_PASSWORD
+                    val forceRisk = isDev && call.request.headers["X-Force-Risk"]?.lowercase() == "true"
+                    val needEmailCheck = forceRisk || riskEngine.needEmailVerification(email, call.request.local.remoteHost, op)
+                    if (needEmailCheck) {
+                        val hint = if (req.emailCode.isNullOrBlank()) {
+                            verificationManager.requestCode(email, op)
+                        } else {
+                            verificationManager.verify(email, op, req.emailCode)
+                        }
+
+                        if (!hint.success || hint.status != "OK") {
+                            return@post call.respond(statusForHint(hint), hint)
+                        }
+                    }
 
                     val updated = executeUpdate(
                         "UPDATE users SET password = ? WHERE email = ?",
@@ -519,7 +896,8 @@ fun Application.configureRouting() {
                             email = p["email"] ?: "",
                             password = p["password"] ?: "",
                             question = p["question"] ?: "",
-                            answer = p["answer"] ?: ""
+                            answer = p["answer"] ?: "",
+                            emailCode = p["emailCode"]
                         )
                     }
                 }
@@ -538,6 +916,20 @@ fun Application.configureRouting() {
                         ?: return@post call.respond(HttpStatusCode.NotFound, GenericResponse(false, "User not found"))
 
                     if (dbPwd != req.password) return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "当前密码不正确"))
+
+                    val op = VerificationOperation.CHANGE_SECURITY_QUESTION
+                    val forceRisk = isDev && call.request.headers["X-Force-Risk"]?.lowercase() == "true"
+                    val needEmailCheck = forceRisk || riskEngine.needEmailVerification(email, call.request.local.remoteHost, op)
+                    if (needEmailCheck) {
+                        val hint = if (req.emailCode.isNullOrBlank()) {
+                            verificationManager.requestCode(email, op)
+                        } else {
+                            verificationManager.verify(email, op, req.emailCode)
+                        }
+                        if (!hint.success || hint.status != "OK") {
+                            return@post call.respond(statusForHint(hint), hint)
+                        }
+                    }
 
                     val updated = executeUpdate(
                         "UPDATE users SET secQuestion = ?, secAnswerHash = ? WHERE email = ?",

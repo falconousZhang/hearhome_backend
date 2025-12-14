@@ -26,7 +26,6 @@ dependencies {
     implementation(libs.ktor.server.config.yaml)
     testImplementation(libs.ktor.server.test.host)
     testImplementation(libs.kotlin.test.junit)
-    // 这行代码告诉“工头”Gradle：
-    // “去给我雇一个懂MySQL数据库语言的专家(驱动)，我们需要他来和数据库对话。”
     implementation("mysql:mysql-connector-java:8.0.28")
+    implementation("com.sun.mail:jakarta.mail:2.0.1")
 }
