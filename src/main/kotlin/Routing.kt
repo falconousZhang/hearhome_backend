@@ -242,6 +242,8 @@ data class ResetPasswordRequest(
     val email: String,
     val answer: String? = null,
     val newPassword: String,
+    val confirmPassword: String? = null,
+    val newEmail: String? = null,
     val emailCode: String? = null,
     val method: String? = null
 )
@@ -257,7 +259,7 @@ data class LikeRequest(val userId: Int)
 data class UpdatePasswordRequest(
     val email: String,
     val oldPassword: String,
-    val securityAnswer: String,
+    val securityAnswer: String? = null,
     val newPassword: String,
     val emailCode: String? = null
 )
@@ -662,6 +664,9 @@ fun Application.configureRouting() {
                     if (email.isBlank() || req.newPassword.isBlank()) {
                         return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "邮箱和新密码不能为空"))
                     }
+                    if (!req.confirmPassword.isNullOrBlank() && req.confirmPassword != req.newPassword) {
+                        return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "两次输入的密码不一致"))
+                    }
 
                     val method = (req.method ?: "EMAIL").uppercase()
                     if (method == "SECURITY_QUESTION") {
@@ -684,11 +689,24 @@ fun Application.configureRouting() {
                         val ok = sha256(req.answer.trim()) == hashInDb || req.answer.trim() == hashInDb
                         if (!ok) return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "密保答案不正确"))
 
+                        val targetEmail = req.newEmail?.trim().takeUnless { it.isNullOrBlank() } ?: email
+                        if (targetEmail != email) {
+                            val exists = executeQuery(
+                                "SELECT 1 FROM users WHERE email = ? LIMIT 1",
+                                { setString(1, targetEmail) }
+                            ) { 1 }.isNotEmpty()
+                            if (exists) return@post call.respond(HttpStatusCode.Conflict, GenericResponse(false, "新邮箱已被占用"))
+                        }
+
                         val updated = executeUpdate(
-                            "UPDATE users SET password = ? WHERE email = ?",
-                            { setString(1, req.newPassword); setString(2, email) }
+                            "UPDATE users SET password = ?, email = ? WHERE email = ?",
+                            {
+                                setString(1, req.newPassword)
+                                setString(2, targetEmail)
+                                setString(3, email)
+                            }
                         )
-                        if (updated > 0) call.respond(HttpStatusCode.OK, GenericResponse(true, "密码已重置"))
+                        if (updated > 0) call.respond(HttpStatusCode.OK, GenericResponse(true, "密码已重置，请使用新邮箱/新密码登录"))
                         else call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "密码重置失败"))
                     } else {
                         val hint = if (req.emailCode.isNullOrBlank()) {
@@ -713,6 +731,26 @@ fun Application.configureRouting() {
                 }
             }
 
+            // 兼容前端找回密码获取验证码的旧路径
+            post("/reset-password/code") {
+                val body = call.receive<Map<String, String>>()
+                val email = body["email"]?.trim().orEmpty()
+                if (email.isBlank()) return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "邮箱不能为空"))
+                val hint = verificationManager.requestCode(email, VerificationOperation.RESET_PASSWORD)
+                val status = if (hint.success) HttpStatusCode.OK else statusForHint(hint)
+                call.respond(status, hint)
+            }
+
+            // 额外兼容路径，避免 404（部分前端可能调用 send-code）
+            post("/reset-password/send-code") {
+                val body = call.receive<Map<String, String>>()
+                val email = body["email"]?.trim().orEmpty()
+                if (email.isBlank()) return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "邮箱不能为空"))
+                val hint = verificationManager.requestCode(email, VerificationOperation.RESET_PASSWORD)
+                val status = if (hint.success) HttpStatusCode.OK else statusForHint(hint)
+                call.respond(status, hint)
+            }
+
             // ===== 个人中心：修改密码 =====
             post("/update-password") {
                 val req: UpdatePasswordRequest = when {
@@ -722,7 +760,7 @@ fun Application.configureRouting() {
                         UpdatePasswordRequest(
                             email = p["email"] ?: "",
                             oldPassword = p["oldPassword"] ?: "",
-                            securityAnswer = p["securityAnswer"] ?: "",
+                            securityAnswer = p["securityAnswer"],
                             newPassword = p["newPassword"] ?: "",
                             emailCode = p["emailCode"]
                         )
@@ -731,8 +769,8 @@ fun Application.configureRouting() {
 
                 try {
                     val email = req.email.trim()
-                    if (email.isBlank() || req.oldPassword.isBlank() || req.securityAnswer.isBlank() || req.newPassword.isBlank()) {
-                        return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "所有字段均不能为空"))
+                    if (email.isBlank() || req.oldPassword.isBlank() || req.newPassword.isBlank()) {
+                        return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "邮箱、旧密码、新密码不能为空"))
                     }
 
                     val row = executeQuery(
@@ -745,8 +783,12 @@ fun Application.configureRouting() {
                     val (dbPwd, dbAnsHash) = row
                     if (dbPwd != req.oldPassword) return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "旧密码不正确"))
 
-                    val ansOk = (sha256(req.securityAnswer.trim()) == dbAnsHash) || (req.securityAnswer.trim() == dbAnsHash)
-                    if (!ansOk) return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "安全问题回答错误"))
+                    // 安全问题不再作为必填；如提供则校验
+                    val answerProvided = !req.securityAnswer.isNullOrBlank()
+                    if (answerProvided && dbAnsHash.isNotBlank()) {
+                        val ansOk = (sha256(req.securityAnswer.trim()) == dbAnsHash) || (req.securityAnswer.trim() == dbAnsHash)
+                        if (!ansOk) return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "安全问题回答错误"))
+                    }
 
                     val op = VerificationOperation.CHANGE_PASSWORD
                     val forceRisk = isDev && call.request.headers["X-Force-Risk"]?.lowercase() == "true"
