@@ -433,7 +433,9 @@ private class RiskEngine {
     }
 
     fun needEmailVerification(email: String, ip: String?, op: VerificationOperation): Boolean {
-        val profile = profiles[email.lowercase()] ?: return true // 无历史画像时默认提升校验强度
+        val profile = profiles[email.lowercase()]
+        // 登录场景：首次无画像时不强制验证码，避免阻塞初次登录；其他操作保持谨慎
+        if (profile == null) return op != VerificationOperation.LOGIN
         val longInactive = System.currentTimeMillis() - profile.lastLoginAt > inactivityThreshold
         val ipChanged = !profile.lastLoginIp.isNullOrBlank() && ip != null && profile.lastLoginIp != ip
         return longInactive || ipChanged
@@ -680,12 +682,22 @@ fun Application.configureRouting() {
                     val user = executeQuery("SELECT * FROM users WHERE email = ? AND password = ?", { setString(1, req.email); setString(2, req.password) }) { rs ->
                         User(rs.getInt("uid"), rs.getString("email"), "", rs.getString("secQuestion"), "", rs.getString("nickname"), rs.getString("gender"), rs.getString("avatarColor"), rs.getString("relationshipStatus"), rs.getInt("partnerId").takeIf { !rs.wasNull() })
                     }.firstOrNull()
-                    if (user != null) {
-                        riskEngine.recordLogin(user.email, call.request.local.remoteHost)
-                        call.respond(user)
-                    } else {
-                        call.respond(HttpStatusCode.Unauthorized, GenericResponse(false, "Invalid email or password."))
+                    if (user == null) return@post call.respond(HttpStatusCode.Unauthorized, GenericResponse(false, "Invalid email or password."))
+
+                    val needEmailCheck = riskEngine.needEmailVerification(user.email, call.request.local.remoteHost, VerificationOperation.LOGIN)
+                    if (needEmailCheck) {
+                        val hint = if (req.emailCode.isNullOrBlank()) {
+                            verificationManager.requestCode(user.email, VerificationOperation.LOGIN)
+                        } else {
+                            verificationManager.verify(user.email, VerificationOperation.LOGIN, req.emailCode)
+                        }
+                        if (!hint.success || hint.status != "OK") {
+                            return@post call.respond(statusForHint(hint), hint)
+                        }
                     }
+
+                    riskEngine.recordLogin(user.email, call.request.local.remoteHost)
+                    call.respond(user)
                 } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
             }
 
