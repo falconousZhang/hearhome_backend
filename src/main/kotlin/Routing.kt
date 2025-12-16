@@ -218,6 +218,47 @@ data class SpaceMember(
     val joinedAt: Long = System.currentTimeMillis(),
     val status: String = "active" // "active", "pending", "left"
 )
+
+@Serializable
+data class SpacePetAttributes(
+    val mood: Int = 50,
+    val health: Int = 80,
+    val energy: Int = 60,
+    val hydration: Int = 60,
+    val intimacy: Int = 50
+)
+
+@Serializable
+data class SpacePet(
+    val id: Int = 0,
+    val spaceId: Int,
+    val name: String,
+    val type: String = "pet",
+    val attributes: SpacePetAttributes,
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Serializable
+data class SpacePetRequest(
+    val name: String? = null,
+    val type: String? = null,
+    val attributes: SpacePetAttributes
+)
+
+private fun ResultSet.toSpacePet(): SpacePet = SpacePet(
+    id = getInt("id"),
+    spaceId = getInt("spaceId"),
+    name = getString("name"),
+    type = getString("type"),
+    attributes = SpacePetAttributes(
+        mood = getInt("mood"),
+        health = getInt("health"),
+        energy = getInt("energy"),
+        hydration = getInt("hydration"),
+        intimacy = getInt("intimacy")
+    ),
+    updatedAt = getLong("updatedAt")
+)
 @Serializable
 data class CreateSpaceRequest(
     val name: String,
@@ -1315,6 +1356,103 @@ fun Application.configureRouting() {
                     }
                 } catch (e: Exception) {
                     call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "查询失败"))
+                }
+            }
+
+            route("/{spaceId}/pet") {
+                get {
+                    val spaceId = call.parameters["spaceId"]?.toIntOrNull()
+                        ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid space ID"))
+                    try {
+                        val pet = executeQuery(
+                            "SELECT * FROM space_pets WHERE spaceId = ?",
+                            { setInt(1, spaceId) }
+                        ) { it.toSpacePet() }.firstOrNull()
+
+                        if (pet != null) {
+                            call.respond(pet)
+                        } else {
+                            call.respond(HttpStatusCode.NotFound, GenericResponse(false, "No pet data for this space"))
+                        }
+                    } catch (e: Exception) {
+                        call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "查询宠物信息失败"))
+                    }
+                }
+
+                post {
+                    val spaceId = call.parameters["spaceId"]?.toIntOrNull()
+                        ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid space ID"))
+                    val request = call.receive<SpacePetRequest>()
+                    try {
+                        val existsSpace = executeQuery(
+                            "SELECT 1 FROM spaces WHERE id = ? AND status = 'active'",
+                            { setInt(1, spaceId) }
+                        ) { it.getInt(1) }.isNotEmpty()
+                        if (!existsSpace) {
+                            return@post call.respond(HttpStatusCode.NotFound, GenericResponse(false, "空间不存在"))
+                        }
+
+                        val now = System.currentTimeMillis()
+                        val resolvedName = request.name?.takeIf { it.isNotBlank() } ?: "萌宠"
+                        val resolvedType = request.type?.takeIf { it.isNotBlank() } ?: "pet"
+                        val attributes = request.attributes
+
+                        val existingPet = executeQuery(
+                            "SELECT * FROM space_pets WHERE spaceId = ?",
+                            { setInt(1, spaceId) }
+                        ) { it.toSpacePet() }.firstOrNull()
+
+                        if (existingPet == null) {
+                            val newId = executeInsert(
+                                "INSERT INTO space_pets (spaceId, name, type, mood, health, energy, hydration, intimacy, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                {
+                                    setInt(1, spaceId);
+                                    setString(2, resolvedName);
+                                    setString(3, resolvedType);
+                                    setInt(4, attributes.mood);
+                                    setInt(5, attributes.health);
+                                    setInt(6, attributes.energy);
+                                    setInt(7, attributes.hydration);
+                                    setInt(8, attributes.intimacy);
+                                    setLong(9, now)
+                                }
+                            )
+
+                            val created = SpacePet(
+                                id = newId,
+                                spaceId = spaceId,
+                                name = resolvedName,
+                                type = resolvedType,
+                                attributes = attributes,
+                                updatedAt = now
+                            )
+                            call.respond(HttpStatusCode.Created, created)
+                        } else {
+                            executeUpdate(
+                                "UPDATE space_pets SET name = ?, type = ?, mood = ?, health = ?, energy = ?, hydration = ?, intimacy = ?, updatedAt = ? WHERE id = ?",
+                                {
+                                    setString(1, resolvedName);
+                                    setString(2, resolvedType);
+                                    setInt(3, attributes.mood);
+                                    setInt(4, attributes.health);
+                                    setInt(5, attributes.energy);
+                                    setInt(6, attributes.hydration);
+                                    setInt(7, attributes.intimacy);
+                                    setLong(8, now);
+                                    setInt(9, existingPet.id)
+                                }
+                            )
+                            val updated = existingPet.copy(
+                                name = resolvedName,
+                                type = resolvedType,
+                                attributes = attributes,
+                                updatedAt = now
+                            )
+                            call.respond(HttpStatusCode.OK, updated)
+                        }
+                    } catch (e: Exception) {
+                        call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "保存宠物信息失败"))
+                    }
                 }
             }
             // --- 解散空间 --------------------------------------------------------------------------------------------wdz
