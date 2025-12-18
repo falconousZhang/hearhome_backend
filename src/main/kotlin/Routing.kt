@@ -126,6 +126,8 @@ data class Message(
     val receiverId: Int,
     val content: String? = null,
     val imageUrl: String? = null,
+    val audioUrl: String? = null,
+    val audioDuration: Long? = null,
     val timestamp: Long,
     val isRead: Boolean = false
 )
@@ -638,6 +640,43 @@ fun Application.configureRouting() {
                     call.respond(HttpStatusCode.BadRequest, mapOf("error" to "未找到文件"))
                 else
                     call.respond(mapOf("imageUrl" to imageUrl))
+
+            } catch (e: Exception) {
+                call.respond(HttpStatusCode.InternalServerError, mapOf("error" to e.message))
+            }
+        }
+
+        post("/upload/audio") {
+            try {
+                val multipart = call.receiveMultipart()
+                var audioUrl: String? = null
+
+                multipart.forEachPart { part ->
+                    if (part is PartData.FileItem) {
+                        val originalFileName = part.originalFileName ?: "audio_${System.currentTimeMillis()}.m4a"
+                        val fileName = "${System.currentTimeMillis()}_$originalFileName"
+
+                        val uploadDir = File("uploads")
+                        if (!uploadDir.exists()) uploadDir.mkdirs()
+
+                        val file = File(uploadDir, fileName)
+
+                        part.streamProvider().use { input ->
+                            file.outputStream().buffered().use { output ->
+                                input.copyTo(output)
+                            }
+                        }
+
+                        val baseUrl = "http://${call.request.host()}:${call.request.port()}"
+                        audioUrl = "$baseUrl/uploads/$fileName"
+                    }
+                    part.dispose()
+                }
+
+                if (audioUrl == null)
+                    call.respond(HttpStatusCode.BadRequest, mapOf("error" to "未找到文件"))
+                else
+                    call.respond(mapOf("audioUrl" to audioUrl))
 
             } catch (e: Exception) {
                 call.respond(HttpStatusCode.InternalServerError, mapOf("error" to e.message))
@@ -2410,6 +2449,8 @@ fun Application.configureRouting() {
                             receiverId = rs.getInt("receiverId"),
                             content = rs.getString("content"),
                             imageUrl = rs.getString("imageUrl"), // 读取 imageUrl 字段
+                            audioUrl = rs.getString("audioUrl"),
+                            audioDuration = rs.getLong("audioDuration").takeIf { !rs.wasNull() },
                             timestamp = rs.getLong("timestamp"),
                             isRead = rs.getBoolean("isRead")
                         )
@@ -2422,14 +2463,16 @@ fun Application.configureRouting() {
             post {
                 val message = call.receive<Message>()
                 try {
-                    // 在 SQL 语句中添加 imageUrl
-                    val newId = executeInsert("INSERT INTO messages (senderId, receiverId, content, imageUrl, timestamp, isRead) VALUES (?, ?, ?, ?, ?, ?)", {
+                    // 在 SQL 语句中添加 imageUrl, audioUrl, audioDuration
+                    val newId = executeInsert("INSERT INTO messages (senderId, receiverId, content, imageUrl, audioUrl, audioDuration, timestamp, isRead) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", {
                         setInt(1, message.senderId)
                         setInt(2, message.receiverId)
                         setString(3, message.content)
                         setString(4, message.imageUrl) // 设置 imageUrl 的值
-                        setLong(5, System.currentTimeMillis())
-                        setBoolean(6, false)
+                        setString(5, message.audioUrl)
+                        if (message.audioDuration != null) setLong(6, message.audioDuration) else setNull(6, java.sql.Types.BIGINT)
+                        setLong(7, System.currentTimeMillis())
+                        setBoolean(8, false)
                     })
                     if (newId != -1) call.respond(HttpStatusCode.Created, message.copy(id = newId))
                     else call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "发送消息失败。"))
