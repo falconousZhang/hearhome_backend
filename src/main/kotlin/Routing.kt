@@ -29,7 +29,6 @@ import kotlin.random.Random
 import io.ktor.http.content.*
 
 // =============== 工具：本地 SHA-256（避免额外依赖） ===============
-
 private fun sha256(s: String): String {
     val md = java.security.MessageDigest.getInstance("SHA-256")
     return md.digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
@@ -37,13 +36,23 @@ private fun sha256(s: String): String {
 private val EMAIL_REGEX =
     Regex("^[A-Za-z0-9+_.-]+@[A-Za-z0-9.-]+\\.[A-Za-z0-9.-]+$")
 
-private const val MAX_EMAIL_LENGTH = 25
+private const val MAX_EMAIL_LENGTH = 254
 
 private fun validateEmail(emailRaw: String): String? {
     val email = emailRaw.trim()
     if (email.isBlank()) return "邮箱不能为空"
     if (email.length > MAX_EMAIL_LENGTH) return "邮箱长度不能超过 $MAX_EMAIL_LENGTH 个字符"
     if (!EMAIL_REGEX.matches(email)) return "邮箱格式不正确"
+    return null
+}
+
+private val ENGLISH_LETTER_REGEX = Regex("[A-Za-z]")
+private val CHINESE_CHAR_REGEX = Regex("[\\p{IsHan}]")
+
+private fun validatePasswordFormat(passwordRaw: String, fieldLabel: String = "密码"): String? {
+    val password = passwordRaw.trim()
+    if (!ENGLISH_LETTER_REGEX.containsMatchIn(password)) return "${fieldLabel}必须包含英文字母"
+    if (CHINESE_CHAR_REGEX.containsMatchIn(password)) return "${fieldLabel}不能包含中文字符"
     return null
 }
 
@@ -409,7 +418,7 @@ private class SmtpMailer(
         }
 
         Transport.send(message)
-        logger.info("Verification code sent to $to for ${operation.name}")
+        logger.info("验证码已发送至 $to，操作：${operation.name}")
     }
 }
 
@@ -440,7 +449,7 @@ private class EmailVerificationManager(
         try {
             mailer.sendCode(email, code, op)
         } catch (ex: Exception) {
-            logger.error("Failed to send email code: ${ex.message}", ex)
+            logger.error("发送邮件验证码失败：${ex.message}", ex)
             return VerificationHint(false, STATUS_TOO_MANY_REQUESTS, "发送验证码失败，请稍后再试", op.name)
         }
 
@@ -514,7 +523,7 @@ fun Application.configureRouting() {
     } else {
         object : Mailer {
             override fun sendCode(to: String, code: String, operation: VerificationOperation) {
-                logger.warn("SMTP credentials not configured, skip sending code for ${operation.name} to $to")
+                logger.warn("未配置 SMTP 凭据，已跳过向 $to 发送 ${operation.name} 验证码")
             }
         }
     }
@@ -543,9 +552,9 @@ fun Application.configureRouting() {
     try {
         Class.forName("com.mysql.cj.jdbc.Driver")
         connection = DriverManager.getConnection(jdbcUrl)
-        log.info(">>>>>> Database connection successful! <<<<<<")
+        log.info(">>>>>> 数据库连接成功！<<<<<<")
     } catch (e: Exception) {
-        log.error("!!!!!! Database connection failed! Error: ${e.message} !!!!!!")
+        log.error("!!!!!! 数据库连接失败！错误：${e.message} !!!!!!")
         e.printStackTrace()
     }
 
@@ -554,7 +563,7 @@ fun Application.configureRouting() {
         synchronized(this) {
             if (connection == null || connection!!.isClosed) {
                 connection = DriverManager.getConnection(jdbcUrl)
-                log.info(">>>>>> Database connection re-established. <<<<<<")
+                log.info(">>>>>> 数据库连接已重新建立。<<<<<<")
             }
             return connection!!
         }
@@ -562,7 +571,7 @@ fun Application.configureRouting() {
 
     environment.monitor.subscribe(ApplicationStopping) {
         connection?.close()
-        log.info(">>>>>> Database connection gracefully closed. <<<<<<")
+        log.info(">>>>>> 数据库连接已正常关闭。<<<<<<")
     }
 
     // --- 数据库操作辅助函数 ---
@@ -596,7 +605,7 @@ fun Application.configureRouting() {
 
     // --- 路由定义 ---
     routing {
-        get("/") { call.respondText("Welcome to HearHome App Backend!") }
+        get("/") { call.respondText("欢迎使用 HearHome 应用后端！") }
 
         post("/upload/image") {
             try {
@@ -626,7 +635,7 @@ fun Application.configureRouting() {
                 }
 
                 if (imageUrl == null)
-                    call.respond(HttpStatusCode.BadRequest, mapOf("error" to "No file found"))
+                    call.respond(HttpStatusCode.BadRequest, mapOf("error" to "未找到文件"))
                 else
                     call.respond(mapOf("imageUrl" to imageUrl))
 
@@ -694,6 +703,16 @@ fun Application.configureRouting() {
                     )
                 }
 
+                val passwordError = validatePasswordFormat(user.password)
+                if (passwordError != null) {
+                    return@post call.respond(
+                        HttpStatusCode.BadRequest,
+                        GenericResponse(false, passwordError)
+                    )
+                }
+
+                val sanitizedPassword = user.password.trim()
+
                 try {
                     // ② 再做邮箱是否已注册检查（保留你原有 SQL）
                     val existing = executeQuery(
@@ -728,7 +747,7 @@ fun Application.configureRouting() {
             """.trimIndent(),
                         {
                             setString(1, user.email.trim())
-                            setString(2, user.password)          // 实际上你可能还有密码加密逻辑
+                            setString(2, sanitizedPassword)          // 实际上你可能还有密码加密逻辑
                             setString(3, user.nickname)
                             setString(4, user.gender ?: "single")
                             setString(5, user.avatarColor ?: "#FFB6C1")
@@ -762,7 +781,7 @@ fun Application.configureRouting() {
             get("/profile/{id}") {
                 val userId = call.parameters["id"]?.toIntOrNull()
                 if (userId == null) {
-                    return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid user ID"))
+                    return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的用户ID"))
                 }
                 try {
                     val user = executeQuery(
@@ -781,7 +800,7 @@ fun Application.configureRouting() {
                         )
                     }.firstOrNull()
 
-                    if (user != null) call.respond(user) else call.respond(HttpStatusCode.NotFound, GenericResponse(false, "User not found"))
+                    if (user != null) call.respond(user) else call.respond(HttpStatusCode.NotFound, GenericResponse(false, "未找到用户"))
                 } catch (e: Exception) {
                     call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString()))
                 }
@@ -793,7 +812,7 @@ fun Application.configureRouting() {
                     val user = executeQuery("SELECT * FROM users WHERE email = ? AND password = ?", { setString(1, req.email); setString(2, req.password) }) { rs ->
                         User(rs.getInt("uid"), rs.getString("email"), "", rs.getString("secQuestion"), "", rs.getString("nickname"), rs.getString("gender"), rs.getString("avatarColor"), rs.getString("relationshipStatus"), rs.getInt("partnerId").takeIf { !rs.wasNull() })
                     }.firstOrNull()
-                    if (user == null) return@post call.respond(HttpStatusCode.Unauthorized, GenericResponse(false, "Invalid email or password."))
+                    if (user == null) return@post call.respond(HttpStatusCode.Unauthorized, GenericResponse(false, "邮箱或密码不正确。"))
 
                     val needEmailCheck = riskEngine.needEmailVerification(user.email, call.request.local.remoteHost, VerificationOperation.LOGIN)
                     if (needEmailCheck) {
@@ -879,10 +898,15 @@ fun Application.configureRouting() {
                             return@post call.respond(HttpStatusCode.OK, GenericResponse(true, "密保答案正确，可继续设置新密码"))
                         }
 
+                        val sanitizedPassword = req.newPassword.trim()
+                        val newPasswordError = validatePasswordFormat(sanitizedPassword, "新密码")
+                        if (newPasswordError != null) {
+                            return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, newPasswordError))
+                        }
                         val updated = executeUpdate(
                             "UPDATE users SET password = ?, email = ? WHERE email = ?",
                             {
-                                setString(1, req.newPassword)
+                                setString(1, sanitizedPassword)
                                 setString(2, targetEmail)
                                 setString(3, email)
                             }
@@ -900,9 +924,14 @@ fun Application.configureRouting() {
                             return@post call.respond(statusForHint(hint), hint)
                         }
 
+                        val sanitizedPassword = req.newPassword.trim()
+                        val newPasswordError = validatePasswordFormat(sanitizedPassword, "新密码")
+                        if (newPasswordError != null) {
+                            return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, newPasswordError))
+                        }
                         val updated = executeUpdate(
                             "UPDATE users SET password = ? WHERE email = ?",
-                            { setString(1, req.newPassword); setString(2, email) }
+                            { setString(1, sanitizedPassword); setString(2, email) }
                         )
                         if (updated > 0) call.respond(HttpStatusCode.OK, GenericResponse(true, "密码已重置"))
                         else call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "密码重置失败"))
@@ -954,12 +983,18 @@ fun Application.configureRouting() {
                         return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "邮箱、旧密码、新密码不能为空"))
                     }
 
+                    val sanitizedPassword = req.newPassword.trim()
+                    val newPasswordError = validatePasswordFormat(sanitizedPassword, "新密码")
+                    if (newPasswordError != null) {
+                        return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, newPasswordError))
+                    }
+
                     val row = executeQuery(
                         "SELECT password, secAnswerHash FROM users WHERE email = ?",
                         { setString(1, email) }
                     ) { rs -> rs.getString("password") to (rs.getString("secAnswerHash") ?: "") }
                         .firstOrNull()
-                        ?: return@post call.respond(HttpStatusCode.NotFound, GenericResponse(false, "User not found"))
+                        ?: return@post call.respond(HttpStatusCode.NotFound, GenericResponse(false, "未找到用户"))
 
                     val (dbPwd, dbAnsHash) = row
                     if (dbPwd != req.oldPassword) return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "旧密码不正确"))
@@ -988,7 +1023,7 @@ fun Application.configureRouting() {
 
                     val updated = executeUpdate(
                         "UPDATE users SET password = ? WHERE email = ?",
-                        { setString(1, req.newPassword); setString(2, email) }
+                        { setString(1, sanitizedPassword); setString(2, email) }
                     )
                     if (updated > 0) call.respond(HttpStatusCode.OK, GenericResponse(true, "密码更新成功"))
                     else call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "密码更新失败"))
@@ -1024,7 +1059,7 @@ fun Application.configureRouting() {
                         { setString(1, email) }
                     ) { rs -> rs.getString("password") }
                         .firstOrNull()
-                        ?: return@post call.respond(HttpStatusCode.NotFound, GenericResponse(false, "User not found"))
+                        ?: return@post call.respond(HttpStatusCode.NotFound, GenericResponse(false, "未找到用户"))
 
                     if (dbPwd != req.password) return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "当前密码不正确"))
 
@@ -1061,7 +1096,7 @@ fun Application.configureRouting() {
         // --- Space Routes ---
         route("/space") {
             get {
-                val userId = call.request.queryParameters["userId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Query parameter 'userId' is required."))
+                val userId = call.request.queryParameters["userId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "缺少 userId 查询参数"))
                 try {
                     // [MODIFIED] The SQL query now also fetches the user's role, status and member id for each space.
                     val sql = """
@@ -1089,7 +1124,7 @@ fun Application.configureRouting() {
                         )
                     }
                     call.respond(spaces)
-                } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "Database error")) }
+                } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "数据库错误")) }
             }
 
             post {
@@ -1299,7 +1334,7 @@ fun Application.configureRouting() {
             post("/members/approve/{memberId}") {
                 val memberId = call.parameters["memberId"]?.toIntOrNull()
                 if (memberId == null) {
-                    call.respond(HttpStatusCode.BadRequest, "Invalid member ID")
+                    call.respond(HttpStatusCode.BadRequest, "无效的成员ID")
                     return@post
                 }
 
@@ -1314,20 +1349,20 @@ fun Application.configureRouting() {
                     log.info("UPDATE executed, rows affected: $rowsAffected")
 
                     if (rowsAffected > 0) {
-                        call.respond(HttpStatusCode.OK, GenericResponse(true, "Member approved successfully"))
+                        call.respond(HttpStatusCode.OK, GenericResponse(true, "成员审核通过"))
                     } else {
-                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "Member not found"))
+                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "未找到成员"))
                     }
                 } catch (e: Exception) {
                     log.error("approveMember exception: ${e.message}", e)
-                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "Failed to approve member: ${e.message}"))
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "成员审批失败：${e.message}"))
                 }
             }
 
             post("/members/reject/{memberId}") {
                 val memberId = call.parameters["memberId"]?.toIntOrNull()
                 if (memberId == null) {
-                    call.respond(HttpStatusCode.BadRequest, "Invalid member ID")
+                    call.respond(HttpStatusCode.BadRequest, "无效的成员ID")
                     return@post
                 }
 
@@ -1342,17 +1377,17 @@ fun Application.configureRouting() {
                     log.info("DELETE executed, rows affected: $rowsAffected")
 
                     if (rowsAffected > 0) {
-                        call.respond(HttpStatusCode.OK, GenericResponse(true, "Member rejected successfully"))
+                        call.respond(HttpStatusCode.OK, GenericResponse(true, "成员已拒绝"))
                     } else {
-                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "Member not found"))
+                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "未找到成员"))
                     }
                 } catch (e: Exception) {
                     log.error("rejectMember exception: ${e.message}", e)
-                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "Failed to reject member: ${e.message}"))
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "成员拒绝失败：${e.message}"))
                 }
             }
             delete("/members/{memberId}") {
-                val memberId = call.parameters["memberId"]?.toIntOrNull() ?: return@delete call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid member ID"))
+                val memberId = call.parameters["memberId"]?.toIntOrNull() ?: return@delete call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的成员ID"))
                 try {
                     // 删除成员记录
                     val deletedRows = executeUpdate("DELETE FROM space_members WHERE id = ?", { setInt(1, memberId) })
@@ -1367,9 +1402,9 @@ fun Application.configureRouting() {
             }
 
             post("/leave/{spaceId}") {
-                val spaceId = call.parameters["spaceId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid space ID"))
+                val spaceId = call.parameters["spaceId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的空间ID"))
                 val req = call.receive<Map<String, Int>>()
-                val userId = req["userId"] ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Missing userId"))
+                val userId = req["userId"] ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "缺少 userId"))
 
                 try {
                     // 删除用户的成员记录
@@ -1390,9 +1425,9 @@ fun Application.configureRouting() {
             // --- 打卡间隔设置 ---
             // 更新空间的打卡间隔时间
             put("/{spaceId}/checkin-interval") {
-                val spaceId = call.parameters["spaceId"]?.toIntOrNull() ?: return@put call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid space ID"))
+                val spaceId = call.parameters["spaceId"]?.toIntOrNull() ?: return@put call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的空间ID"))
                 val req = call.receive<Map<String, Long>>()
-                val checkInIntervalSeconds = req["checkInIntervalSeconds"] ?: return@put call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Missing checkInIntervalSeconds"))
+                val checkInIntervalSeconds = req["checkInIntervalSeconds"] ?: return@put call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "缺少 checkInIntervalSeconds"))
 
                 try {
                     val updatedRows = executeUpdate(
@@ -1411,7 +1446,7 @@ fun Application.configureRouting() {
 
             // 获取空间的打卡间隔时间
             get("/{spaceId}/checkin-interval") {
-                val spaceId = call.parameters["spaceId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid space ID"))
+                val spaceId = call.parameters["spaceId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的空间ID"))
 
                 try {
                     val interval = executeQuery(
@@ -1432,7 +1467,7 @@ fun Application.configureRouting() {
             route("/{spaceId}/pet") {
                 get {
                     val spaceId = call.parameters["spaceId"]?.toIntOrNull()
-                        ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid space ID"))
+                        ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的空间ID"))
                     try {
                         val pet = executeQuery(
                             "SELECT * FROM space_pets WHERE spaceId = ?",
@@ -1442,7 +1477,7 @@ fun Application.configureRouting() {
                         if (pet != null) {
                             call.respond(pet)
                         } else {
-                            call.respond(HttpStatusCode.NotFound, GenericResponse(false, "No pet data for this space"))
+                            call.respond(HttpStatusCode.NotFound, GenericResponse(false, "该空间暂无宠物数据"))
                         }
                     } catch (e: Exception) {
                         call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "查询宠物信息失败"))
@@ -1451,7 +1486,7 @@ fun Application.configureRouting() {
 
                 post {
                     val spaceId = call.parameters["spaceId"]?.toIntOrNull()
-                        ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid space ID"))
+                        ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的空间ID"))
                     val request = call.receive<SpacePetRequest>()
                     try {
                         val existsSpace = executeQuery(
@@ -1530,7 +1565,7 @@ fun Application.configureRouting() {
                 val spaceId = call.parameters["spaceId"]?.toIntOrNull()
                     ?: return@delete call.respond(
                         HttpStatusCode.BadRequest,
-                        GenericResponse(false, "Invalid space ID")
+                        GenericResponse(false, "无效的空间ID")
                     )
 
                 // 目前没有登录态，只能靠前端把当前用户 ID 传过来
@@ -1538,7 +1573,7 @@ fun Application.configureRouting() {
                 val requesterId = body["userId"]
                     ?: return@delete call.respond(
                         HttpStatusCode.BadRequest,
-                        GenericResponse(false, "Missing userId")
+                        GenericResponse(false, "缺少 userId")
                     )
 
                 try {
@@ -1618,19 +1653,19 @@ fun Application.configureRouting() {
                 val spaceId = call.parameters["spaceId"]?.toIntOrNull()
                     ?: return@post call.respond(
                         HttpStatusCode.BadRequest,
-                        GenericResponse(false, "Invalid space ID")
+                        GenericResponse(false, "无效的空间ID")
                     )
 
                 val body = call.receive<Map<String, Int>>()
                 val inviterId = body["inviterId"]
                     ?: return@post call.respond(
                         HttpStatusCode.BadRequest,
-                        GenericResponse(false, "Missing inviterId")
+                        GenericResponse(false, "缺少 inviterId")
                     )
                 val friendId = body["friendId"]
                     ?: return@post call.respond(
                         HttpStatusCode.BadRequest,
-                        GenericResponse(false, "Missing friendId")
+                        GenericResponse(false, "缺少 friendId")
                     )
 
                 try {
@@ -1724,7 +1759,7 @@ fun Application.configureRouting() {
             // --- 结束--------------------------------------------------------------------------------------------wdz
             // 获取空间详情（包含打卡间隔）
             get("/{spaceId}") {
-                val spaceId = call.parameters["spaceId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid space ID"))
+                val spaceId = call.parameters["spaceId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的空间ID"))
 
                 try {
                     val space = executeQuery(
@@ -1774,17 +1809,17 @@ fun Application.configureRouting() {
             }
             post("/request") {
                 val req = call.receive<Map<String, Int>>(); val senderId = req["senderId"]; val receiverId = req["receiverId"]; if (senderId == null || receiverId == null) return@post call.respond(HttpStatusCode.BadRequest)
-                try { executeInsert("INSERT INTO friends (senderId, receiverId, status, createdAt) VALUES (?, ?, 'pending', ?)", { setInt(1, senderId); setInt(2, receiverId); setLong(3, System.currentTimeMillis()) }); call.respond(HttpStatusCode.Created, GenericResponse(true, "Friend request sent."))
+                try { executeInsert("INSERT INTO friends (senderId, receiverId, status, createdAt) VALUES (?, ?, 'pending', ?)", { setInt(1, senderId); setInt(2, receiverId); setLong(3, System.currentTimeMillis()) }); call.respond(HttpStatusCode.Created, GenericResponse(true, "好友请求已发送。"))
                 } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
             }
             post("/accept/{requestId}") {
                 val requestId = call.parameters["requestId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest)
-                try { executeUpdate("UPDATE friends SET status = 'accepted' WHERE id = ?", { setInt(1, requestId) }); call.respond(HttpStatusCode.OK, GenericResponse(true, "Friend request accepted."))
+                try { executeUpdate("UPDATE friends SET status = 'accepted' WHERE id = ?", { setInt(1, requestId) }); call.respond(HttpStatusCode.OK, GenericResponse(true, "好友请求已接受。"))
                 } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
             }
             post("/reject/{requestId}") {
                 val requestId = call.parameters["requestId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest)
-                try { executeUpdate("UPDATE friends SET status = 'rejected' WHERE id = ?", { setInt(1, requestId) }); call.respond(HttpStatusCode.OK, GenericResponse(true, "Friend request rejected."))
+                try { executeUpdate("UPDATE friends SET status = 'rejected' WHERE id = ?", { setInt(1, requestId) }); call.respond(HttpStatusCode.OK, GenericResponse(true, "好友请求已拒绝。"))
                 } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
             }
 
@@ -1793,9 +1828,9 @@ fun Application.configureRouting() {
                 try {
                     val deletedRows = executeUpdate("DELETE FROM friends WHERE id = ?", { setInt(1, id) })
                     if (deletedRows > 0) {
-                        call.respond(HttpStatusCode.OK, GenericResponse(true, "Friend deleted."))
+                        call.respond(HttpStatusCode.OK, GenericResponse(true, "好友已删除。"))
                     } else {
-                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "Friend relation not found."))
+                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "未找到好友关系。"))
                     }
                 } catch (e: Exception) {
                     call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString()))
@@ -1819,7 +1854,7 @@ fun Application.configureRouting() {
             }
             post("/request") {
                 val req = call.receive<Map<String, Int>>(); val requesterId = req["requesterId"]; val partnerId = req["partnerId"]; if (requesterId == null || partnerId == null) return@post call.respond(HttpStatusCode.BadRequest)
-                try { executeInsert("INSERT INTO couples (requesterId, partnerId, status, createdAt) VALUES (?, ?, 'pending', ?)", { setInt(1, requesterId); setInt(2, partnerId); setLong(3, System.currentTimeMillis()) }); call.respond(HttpStatusCode.Created, GenericResponse(true, "Couple request sent."))
+                try { executeInsert("INSERT INTO couples (requesterId, partnerId, status, createdAt) VALUES (?, ?, 'pending', ?)", { setInt(1, requesterId); setInt(2, partnerId); setLong(3, System.currentTimeMillis()) }); call.respond(HttpStatusCode.Created, GenericResponse(true, "情侣请求已发送。"))
                 } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
             }
             post("/accept/{requestId}") {
@@ -1897,10 +1932,10 @@ fun Application.configureRouting() {
                     }
 
                     connection?.commit()
-                    call.respond(HttpStatusCode.OK, GenericResponse(true, "Couple request accepted."))
+                    call.respond(HttpStatusCode.OK, GenericResponse(true, "情侣请求已接受。"))
                 } catch (e: Exception) {
                     connection?.rollback()
-                    log.error("Failed to accept couple request: ${e.message}")
+                    log.error("接受情侣请求失败：${e.message}")
                     call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString()))
                 } finally {
                     connection?.autoCommit = true
@@ -1908,7 +1943,7 @@ fun Application.configureRouting() {
             }
             post("/reject/{requestId}") {
                 val requestId = call.parameters["requestId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest)
-                try { executeUpdate("UPDATE couples SET status = 'rejected' WHERE id = ?", { setInt(1, requestId) }); call.respond(HttpStatusCode.OK, GenericResponse(true, "Couple request rejected."))
+                try { executeUpdate("UPDATE couples SET status = 'rejected' WHERE id = ?", { setInt(1, requestId) }); call.respond(HttpStatusCode.OK, GenericResponse(true, "情侣请求已拒绝。"))
                 } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
             }
             delete("/{userId}") {
@@ -1922,8 +1957,8 @@ fun Application.configureRouting() {
                         executeUpdate("UPDATE users SET relationshipStatus = 'single', partnerId = NULL WHERE uid = ?", { setInt(1, couple.second) })
                         executeUpdate("UPDATE users SET relationshipStatus = 'single', partnerId = NULL WHERE uid = ?", { setInt(1, couple.third) })
                         connection?.commit()
-                        call.respond(HttpStatusCode.OK, GenericResponse(true, "Relationship ended."))
-                    } else { connection?.rollback(); call.respond(HttpStatusCode.NotFound, GenericResponse(false, "No active relationship found.")) }
+                        call.respond(HttpStatusCode.OK, GenericResponse(true, "关系已解除。"))
+                    } else { connection?.rollback(); call.respond(HttpStatusCode.NotFound, GenericResponse(false, "未找到有效的关系。")) }
                 } catch (e: Exception) { connection?.rollback(); call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString()))
                 } finally { connection?.autoCommit = true }
             }
@@ -1981,7 +2016,7 @@ fun Application.configureRouting() {
                             )
                         )
                     } else {
-                        call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "Failed to create post."))
+                        call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "发布动态失败。"))
                     }
                 } catch (e: Exception) {
                     call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString()))
@@ -2002,7 +2037,7 @@ fun Application.configureRouting() {
                         executeUpdate("UPDATE space_posts SET likeCount = likeCount + 1 WHERE id = ?", { setInt(1, postId) })
                     }
                     connection?.commit()
-                    call.respond(HttpStatusCode.OK, GenericResponse(true, "Like status toggled."))
+                    call.respond(HttpStatusCode.OK, GenericResponse(true, "点赞状态已更新。"))
                 } catch (e: Exception) {
                     connection?.rollback()
                     call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString()))
@@ -2030,7 +2065,7 @@ fun Application.configureRouting() {
                     connection?.commit()
 
                     if (newId != -1) call.respond(HttpStatusCode.Created, comment.copy(id = newId))
-                    else call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "Failed to create comment."))
+                    else call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "发布评论失败。"))
                 } catch (e: Exception) {
                     connection?.rollback()
                     call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString()))
@@ -2091,7 +2126,7 @@ fun Application.configureRouting() {
 
             // 获取用户收到的所有提醒
             get("/user/{userId}") {
-                val userId = call.parameters["userId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid user ID"))
+                val userId = call.parameters["userId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的用户ID"))
                 try {
                     val mentions = executeQuery(
                         "SELECT * FROM post_mentions WHERE mentionedUserId = ? ORDER BY createdAt DESC",
@@ -2115,7 +2150,7 @@ fun Application.configureRouting() {
 
             // 获取用户的待处理提醒
             get("/user/{userId}/pending") {
-                val userId = call.parameters["userId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid user ID"))
+                val userId = call.parameters["userId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的用户ID"))
                 try {
                     val mentions = executeQuery(
                         "SELECT * FROM post_mentions WHERE mentionedUserId = ? AND status = 'pending' ORDER BY createdAt DESC",
@@ -2139,7 +2174,7 @@ fun Application.configureRouting() {
 
             // 获取动态的所有提醒
             get("/post/{postId}") {
-                val postId = call.parameters["postId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid post ID"))
+                val postId = call.parameters["postId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的动态ID"))
                 try {
                     val mentions = executeQuery(
                         "SELECT * FROM post_mentions WHERE postId = ? ORDER BY createdAt DESC",
@@ -2163,7 +2198,7 @@ fun Application.configureRouting() {
 
             // 标记为已读 (接受打卡)
             post("/{mentionId}/viewed") {
-                val mentionId = call.parameters["mentionId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid mention ID"))
+                val mentionId = call.parameters["mentionId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的提及ID"))
                 try {
                     val currentTime = System.currentTimeMillis()
                     val updatedRows = executeUpdate(
@@ -2180,7 +2215,7 @@ fun Application.configureRouting() {
 
             // 标记为忽略 (拒绝打卡)
             post("/{mentionId}/ignored") {
-                val mentionId = call.parameters["mentionId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid mention ID"))
+                val mentionId = call.parameters["mentionId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的提及ID"))
                 try {
                     val currentTime = System.currentTimeMillis()
                     val updatedRows = executeUpdate(
@@ -2197,7 +2232,7 @@ fun Application.configureRouting() {
 
             // 标记为超时
             post("/{mentionId}/expired") {
-                val mentionId = call.parameters["mentionId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid mention ID"))
+                val mentionId = call.parameters["mentionId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的提及ID"))
                 try {
                     val updatedRows = executeUpdate(
                         "UPDATE post_mentions SET status = 'expired' WHERE id = ? AND status = 'pending'",
@@ -2213,7 +2248,7 @@ fun Application.configureRouting() {
 
             // 更新超时时间 (作者修改)
             put("/{mentionId}/timeout") {
-                val mentionId = call.parameters["mentionId"]?.toIntOrNull() ?: return@put call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid mention ID"))
+                val mentionId = call.parameters["mentionId"]?.toIntOrNull() ?: return@put call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的提及ID"))
                 val request = call.receive<UpdateMentionTimeoutRequest>()
                 try {
                     val currentTime = System.currentTimeMillis()
@@ -2254,7 +2289,7 @@ fun Application.configureRouting() {
 
             // 删除提醒 (作者删除)
             delete("/{mentionId}") {
-                val mentionId = call.parameters["mentionId"]?.toIntOrNull() ?: return@delete call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid mention ID"))
+                val mentionId = call.parameters["mentionId"]?.toIntOrNull() ?: return@delete call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的提及ID"))
                 try {
                     val deletedRows = executeUpdate("DELETE FROM post_mentions WHERE id = ?", { setInt(1, mentionId) })
                     if (deletedRows > 0) {
@@ -2267,8 +2302,8 @@ fun Application.configureRouting() {
 
             // 获取用户在指定空间的未读提醒数量
             get("/user/{userId}/space/{spaceId}/count") {
-                val userId = call.parameters["userId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid user ID"))
-                val spaceId = call.parameters["spaceId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid space ID"))
+                val userId = call.parameters["userId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的用户ID"))
+                val spaceId = call.parameters["spaceId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的空间ID"))
                 try {
                     val count = executeQuery(
                         """SELECT COUNT(*) as cnt FROM post_mentions pm 
@@ -2283,7 +2318,7 @@ fun Application.configureRouting() {
 
             // 更新最后通知时间
             post("/{mentionId}/notified") {
-                val mentionId = call.parameters["mentionId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid mention ID"))
+                val mentionId = call.parameters["mentionId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的提及ID"))
                 try {
                     val currentTime = System.currentTimeMillis()
                     val updatedRows = executeUpdate(
@@ -2323,14 +2358,14 @@ fun Application.configureRouting() {
                         )
                         call.respond(HttpStatusCode.Created, newAnniversary)
                     } else {
-                        call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "Failed to create anniversary."))
+                        call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "创建纪念日失败。"))
                     }
                 } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
             }
 
             // 获取指定空间的纪念日列表 (修改路径以匹配前端)
             get("/space/{spaceId}") {
-                val spaceId = call.parameters["spaceId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid space ID"))
+                val spaceId = call.parameters["spaceId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的空间ID"))
                 try {
                     val anniversaries = executeQuery("SELECT * FROM anniversaries WHERE spaceId = ? ORDER BY dateMillis ASC", { setInt(1, spaceId) }) { rs ->
                         Anniversary(rs.getInt("id"), rs.getInt("spaceId"), rs.getString("name"), rs.getLong("dateMillis"), rs.getString("style"), rs.getInt("creatorUserId"), rs.getString("status"), rs.getLong("createdAt"))
@@ -2341,19 +2376,19 @@ fun Application.configureRouting() {
 
             // 确认纪念日 (修改路径以匹配前端)
             post("/{anniversaryId}/confirm") {
-                val anniversaryId = call.parameters["anniversaryId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid anniversary ID"))
+                val anniversaryId = call.parameters["anniversaryId"]?.toIntOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的纪念日ID"))
                 try {
                     executeUpdate("UPDATE anniversaries SET status = 'active' WHERE id = ?", { setInt(1, anniversaryId) })
-                    call.respond(HttpStatusCode.OK, GenericResponse(true, "Anniversary confirmed."))
+                    call.respond(HttpStatusCode.OK, GenericResponse(true, "纪念日已确认。"))
                 } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
             }
 
             // 删除纪念日
             delete("/{anniversaryId}") {
-                val anniversaryId = call.parameters["anniversaryId"]?.toIntOrNull() ?: return@delete call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid anniversary ID"))
+                val anniversaryId = call.parameters["anniversaryId"]?.toIntOrNull() ?: return@delete call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "无效的纪念日ID"))
                 try {
                     executeUpdate("DELETE FROM anniversaries WHERE id = ?", { setInt(1, anniversaryId) })
-                    call.respond(HttpStatusCode.OK, GenericResponse(true, "Anniversary deleted."))
+                    call.respond(HttpStatusCode.OK, GenericResponse(true, "纪念日已删除。"))
                 } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
             }
         }
@@ -2397,7 +2432,7 @@ fun Application.configureRouting() {
                         setBoolean(6, false)
                     })
                     if (newId != -1) call.respond(HttpStatusCode.Created, message.copy(id = newId))
-                    else call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "Failed to send message."))
+                    else call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "发送消息失败。"))
                 } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
             }
         }
