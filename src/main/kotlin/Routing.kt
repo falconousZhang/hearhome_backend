@@ -29,9 +29,22 @@ import kotlin.random.Random
 import io.ktor.http.content.*
 
 // =============== 工具：本地 SHA-256（避免额外依赖） ===============
+
 private fun sha256(s: String): String {
     val md = java.security.MessageDigest.getInstance("SHA-256")
     return md.digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
+}
+private val EMAIL_REGEX =
+    Regex("^[A-Za-z0-9+_.-]+@[A-Za-z0-9.-]+\\.[A-Za-z0-9.-]+$")
+
+private const val MAX_EMAIL_LENGTH = 25
+
+private fun validateEmail(emailRaw: String): String? {
+    val email = emailRaw.trim()
+    if (email.isBlank()) return "邮箱不能为空"
+    if (email.length > MAX_EMAIL_LENGTH) return "邮箱长度不能超过 $MAX_EMAIL_LENGTH 个字符"
+    if (!EMAIL_REGEX.matches(email)) return "邮箱格式不正确"
+    return null
 }
 
 // ---------------------------------------------------------------------------------
@@ -671,23 +684,80 @@ fun Application.configureRouting() {
 
             post("/register") {
                 val user = call.receive<User>()
+
+                // ① 先做邮箱格式 + 长度校验，防止脏数据入库
+                val emailError = validateEmail(user.email)
+                if (emailError != null) {
+                    return@post call.respond(
+                        HttpStatusCode.BadRequest,
+                        GenericResponse(false, emailError)
+                    )
+                }
+
                 try {
-                    val existing = executeQuery("SELECT uid FROM users WHERE email = ?", { setString(1, user.email) }) { it.getInt(1) }.firstOrNull()
+                    // ② 再做邮箱是否已注册检查（保留你原有 SQL）
+                    val existing = executeQuery(
+                        "SELECT uid FROM users WHERE email = ?",
+                        {
+                            setString(1, user.email.trim())
+                        }
+                    ) { rs ->
+                        rs.getInt("uid")
+                    }.firstOrNull()
+
                     if (existing != null) {
-                        return@post call.respond(HttpStatusCode.Conflict, GenericResponse(false, "This email is already registered."))
+                        // 建议这里一起改成中文提示
+                        return@post call.respond(
+                            HttpStatusCode.Conflict,
+                            GenericResponse(false, "该邮箱已注册")
+                        )
                     }
 
-                    // 若前端传的是明文答案，这里统一转哈希；若已是 64 位十六进制，则保持
-                    val answerHash = if (user.secAnswerHash.matches(Regex("^[0-9a-fA-F]{64}$"))) user.secAnswerHash else sha256(user.secAnswerHash)
+                    // ③ 保留你原来密保答案哈希逻辑
+                    val answerHash =
+                        if (user.secAnswerHash.matches(Regex("^[0-9a-fA-F]{64}$")))
+                            user.secAnswerHash
+                        else
+                            sha256(user.secAnswerHash)
 
-                    val newId = executeInsert("INSERT INTO users (email, password, nickname, gender, avatarColor, relationshipStatus, secQuestion, secAnswerHash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", {
-                        setString(1, user.email); setString(2, user.password); setString(3, user.nickname); setString(4, user.gender); setString(5, user.avatarColor); setString(6, "single"); setString(7, user.secQuestion); setString(8, answerHash)
-                    })
+                    // ④ 保留原来的插入 users 语句（这里示例，用你自己的 SQL 替换）
+                    val newId = executeInsert(
+                        """
+            INSERT INTO users (email, password, nickname, gender, avatarColor, relationshipStatus, secQuestion, secAnswerHash)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """.trimIndent(),
+                        {
+                            setString(1, user.email.trim())
+                            setString(2, user.password)          // 实际上你可能还有密码加密逻辑
+                            setString(3, user.nickname)
+                            setString(4, user.gender ?: "single")
+                            setString(5, user.avatarColor ?: "#FFB6C1")
+                            setString(6, user.relationshipStatus ?: "single")
+                            setString(7, user.secQuestion)
+                            setString(8, answerHash)
+                        }
+                    )
 
-                    if (newId != -1) call.respond(HttpStatusCode.Created, user.copy(uid = newId, password = ""))
-                    else call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, "Failed to create user."))
-                } catch (e: Exception) { call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString())) }
+                    if (newId != -1) {
+                        // 返回时清空密码字段，避免明文泄露
+                        call.respond(
+                            HttpStatusCode.Created,
+                            user.copy(uid = newId, password = "")
+                        )
+                    } else {
+                        call.respond(
+                            HttpStatusCode.InternalServerError,
+                            GenericResponse(false, "创建用户失败")
+                        )
+                    }
+                } catch (e: Exception) {
+                    call.respond(
+                        HttpStatusCode.InternalServerError,
+                        GenericResponse(false, e.message ?: "注册失败")
+                    )
+                }
             }
+
 
             get("/profile/{id}") {
                 val userId = call.parameters["id"]?.toIntOrNull()
