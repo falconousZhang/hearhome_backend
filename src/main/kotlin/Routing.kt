@@ -1130,6 +1130,54 @@ fun Application.configureRouting() {
                     call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "服务器错误"))
                 }
             }
+            // PUT /users/avatar/{id} - 更新用户头像样式
+            put("/avatar/{id}") {
+                @Serializable
+                data class UpdateAvatarRequest(val avatarColor: String)
+
+                val userId = call.parameters["id"]?.toIntOrNull()
+                if (userId == null) {
+                    return@put call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid user ID"))
+                }
+
+                try {
+                    val req = call.receive<UpdateAvatarRequest>()
+
+                    // 验证头像数据格式
+                    // 支持的格式：
+                    // - 纯色：#RRGGBB
+                    // - 渐变：gradient:#RRGGBB:#RRGGBB
+                    // - 马赛克：mosaic:#RRGGBB
+                    // - 波点：dots:#RRGGBB
+                    // - 条纹：stripes:#RRGGBB
+                    // - 菱形：diamond:#RRGGBB
+                    val validPrefixes = listOf("gradient:", "mosaic:", "dots:", "stripes:", "diamond:")
+                    val isValidFormat = req.avatarColor.startsWith("#") ||
+                            validPrefixes.any { prefix ->
+                                req.avatarColor.startsWith(prefix) &&
+                                        req.avatarColor.removePrefix(prefix).split(":").all {
+                                            it.startsWith("#") && it.length in listOf(4, 7, 9)
+                                        }
+                            }
+
+                    if (!isValidFormat) {
+                        return@put call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid avatar format"))
+                    }
+
+                    val updatedRows = executeUpdate(
+                        "UPDATE users SET avatarColor = ? WHERE uid = ?",
+                        { setString(1, req.avatarColor); setInt(2, userId) }
+                    )
+
+                    if (updatedRows > 0) {
+                        call.respond(HttpStatusCode.OK, GenericResponse(true, "Avatar updated successfully"))
+                    } else {
+                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "User not found"))
+                    }
+                } catch (e: Exception) {
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString()))
+                }
+            }
         }
 
         // --- Space Routes ---
