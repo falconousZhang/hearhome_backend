@@ -2085,7 +2085,7 @@ fun Application.configureRouting() {
             get("/comments/{postId}") {
                 val postId = call.parameters["postId"]?.toIntOrNull() ?: return@get call.respond(HttpStatusCode.BadRequest)
                 try {
-                    val comments = executeQuery("SELECT * FROM post_comments WHERE postId = ? AND status = 'normal' ORDER BY timestamp ASC", { setInt(1, postId) }) { rs ->
+                    val comments = executeQuery("SELECT * FROM post_comments WHERE postId = ? AND (status IS NULL OR status = 'normal') ORDER BY timestamp ASC", { setInt(1, postId) }) { rs ->
                         PostComment(rs.getInt("id"), rs.getInt("postId"), rs.getInt("authorId"), rs.getString("content"), rs.getInt("replyToUserId").takeIf { !rs.wasNull() }, rs.getLong("timestamp"), rs.getString("status"))
                     }
                     call.respond(comments)
