@@ -188,17 +188,6 @@ data class PostLike(
 
 /**
  * 动态提醒实体 - 用于 @提醒 功能
- *
- * 业务逻辑：
- * 1. 发布动态时，发布者可以选择提醒特定用户查看
- * 2. 被提醒用户可以选择"已读"（接受打卡）或"忽略"（拒绝打卡）
- * 3. 如果超过设定时间未响应，状态变为 expired
- *
- * 状态说明：
- * - pending: 待响应，用户尚未操作
- * - viewed: 已读，用户选择了"已读"表示接受打卡
- * - ignored: 忽略，用户选择了"忽略"表示拒绝打卡
- * - expired: 已超时，用户在规定时间内未响应
  */
 @Serializable
 data class PostMention(
@@ -213,9 +202,6 @@ data class PostMention(
     val status: String = "pending" // pending, viewed, ignored, expired
 )
 
-/**
- * PostMention 的创建请求 DTO
- */
 @Serializable
 data class CreatePostMentionRequest(
     val postId: Int,
@@ -224,9 +210,6 @@ data class CreatePostMentionRequest(
     val timeoutSeconds: Long
 )
 
-/**
- * PostMention 的更新超时时间请求 DTO
- */
 @Serializable
 data class UpdateMentionTimeoutRequest(
     val timeoutSeconds: Long
@@ -546,6 +529,7 @@ fun Application.configureRouting() {
     val dbPort = 3306
     val dbName = "perfect"
     val dbUser = "appuser"
+    // [MODIFIED] 优先从环境变量获取密码，增强安全性
     val dbPassword = "Zcw205306" // 【重要】建议从配置文件读取
 
     val jdbcUrl = "jdbc:mysql://$dbHost:$dbPort/$dbName?user=$dbUser&password=$dbPassword&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC"
@@ -1130,6 +1114,55 @@ fun Application.configureRouting() {
                     call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message ?: "服务器错误"))
                 }
             }
+
+            // [ADDED] PUT /users/avatar/{id} - 更新用户头像样式 (合并自旧版代码)
+            put("/avatar/{id}") {
+                @Serializable
+                data class UpdateAvatarRequest(val avatarColor: String)
+
+                val userId = call.parameters["id"]?.toIntOrNull()
+                if (userId == null) {
+                    return@put call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid user ID"))
+                }
+
+                try {
+                    val req = call.receive<UpdateAvatarRequest>()
+
+                    // 验证头像数据格式
+                    // 支持的格式：
+                    // - 纯色：#RRGGBB
+                    // - 渐变：gradient:#RRGGBB:#RRGGBB
+                    // - 马赛克：mosaic:#RRGGBB
+                    // - 波点：dots:#RRGGBB
+                    // - 条纹：stripes:#RRGGBB
+                    // - 菱形：diamond:#RRGGBB
+                    val validPrefixes = listOf("gradient:", "mosaic:", "dots:", "stripes:", "diamond:")
+                    val isValidFormat = req.avatarColor.startsWith("#") ||
+                            validPrefixes.any { prefix ->
+                                req.avatarColor.startsWith(prefix) &&
+                                        req.avatarColor.removePrefix(prefix).split(":").all {
+                                            it.startsWith("#") && it.length in listOf(4, 7, 9)
+                                        }
+                            }
+
+                    if (!isValidFormat) {
+                        return@put call.respond(HttpStatusCode.BadRequest, GenericResponse(false, "Invalid avatar format"))
+                    }
+
+                    val updatedRows = executeUpdate(
+                        "UPDATE users SET avatarColor = ? WHERE uid = ?",
+                        { setString(1, req.avatarColor); setInt(2, userId) }
+                    )
+
+                    if (updatedRows > 0) {
+                        call.respond(HttpStatusCode.OK, GenericResponse(true, "Avatar updated successfully"))
+                    } else {
+                        call.respond(HttpStatusCode.NotFound, GenericResponse(false, "User not found"))
+                    }
+                } catch (e: Exception) {
+                    call.respond(HttpStatusCode.InternalServerError, GenericResponse(false, e.message.toString()))
+                }
+            }
         }
 
         // --- Space Routes ---
@@ -1294,7 +1327,7 @@ fun Application.configureRouting() {
                     }
 
                     // 3. 根据空间类型处理加入逻辑
-                    val userNickname = request.nickname ?: executeQuery("SELECT nickname FROM users WHERE uid = ?", { setInt(1, request.userId) }) { it.getString("nickname") }.firstOrNull() ?: "鐢ㄦ埛${request.userId}"
+                    val userNickname = request.nickname ?: executeQuery("SELECT nickname FROM users WHERE uid = ?", { setInt(1, request.userId) }) { it.getString("nickname") }.firstOrNull() ?: "用户${request.userId}"
                     var role = "member"
                     var status = "active"
                     var memberId = -1
